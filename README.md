@@ -1,4 +1,4 @@
-# Koko Launcher (Rust Edition)
+# Koko Launcher
 
 A lightweight rewrite of the Python/PyQt6 Koko Launcher in Rust (`eframe`/`egui` + Win32/WinRT APIs).
 
