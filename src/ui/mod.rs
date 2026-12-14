@@ -1260,7 +1260,7 @@ impl eframe::App for KokoApp {
                         let dots_resp = ui.allocate_rect(dots_rect, Sense::click());
                         let hov = dots_resp.hovered();
                         let (dots_bg, dots_stroke, dots_round) = match self.config.settings.surface_style {
-                            SurfaceStyle::Glass => {
+                            SurfaceStyle::FrostedAcrylic => {
                                 let dots_idle_a = ((0.05 + 0.38 * clarity) * 255.0).round() as u8;
                                 let bg = if hov {
                                     premul_white(42)
@@ -2837,7 +2837,7 @@ impl KokoApp {
         {
             let p = ui.painter();
             let (card_fill, card_border, card_round) = match surface_style {
-                SurfaceStyle::Glass => (
+                SurfaceStyle::FrostedAcrylic => (
                     Color32::from_rgba_premultiplied(
                         scale_a(10.0 * clarity),
                         scale_a(12.0 * clarity),
@@ -2919,7 +2919,7 @@ impl KokoApp {
                         a,
                     )
                 }
-                SurfaceStyle::Glass => {
+                SurfaceStyle::FrostedAcrylic => {
                     if self.config.settings.sync_accent_with_wallpaper {
                         let a = scale_a(255.0);
                         let s = f32::from(a) / 255.0;
@@ -3308,7 +3308,7 @@ fn ease_out_cubic(t: f32) -> f32 {
 
 fn app_surface_card_style(style: SurfaceStyle, clarity: f32, hov_t: f32) -> (Color32, Stroke) {
     match style {
-        SurfaceStyle::Glass => (
+        SurfaceStyle::FrostedAcrylic => (
             Color32::from_rgba_premultiplied(
                 (14.0 + hov_t * 16.0) as u8,
                 (18.0 + hov_t * 18.0) as u8,
@@ -3342,11 +3342,11 @@ fn paint_hub_surface_capsule(
     alpha: f32,
 ) {
     let round = match style {
-        SurfaceStyle::Glass => rect.height() * 0.5,
+        SurfaceStyle::FrostedAcrylic => rect.height() * 0.5,
         SurfaceStyle::SolidMatte => 9.0,
     };
     let (fill, border_col) = match style {
-        SurfaceStyle::Glass => {
+        SurfaceStyle::FrostedAcrylic => {
             let fill = if highlighted {
                 let tint = 0.14 + 0.08 * hov_t;
                 let base = 16.0 + 18.0 * hov_t;
@@ -3426,7 +3426,7 @@ fn paint_hub_tooltip(
         size,
     );
     let (fill, border, round) = match style {
-        SurfaceStyle::Glass => {
+        SurfaceStyle::FrostedAcrylic => {
             let bg_a = ((0.55 + 0.28 * clarity) * 255.0 * alpha).round() as u8;
             (
                 Color32::from_rgba_premultiplied(

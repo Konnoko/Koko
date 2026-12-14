@@ -889,7 +889,7 @@ impl OpaqueSettingsState {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Visual style:");
                         for (style, label) in [
-                            (SurfaceStyle::Glass, "Cristal Glass"),
+                            (SurfaceStyle::FrostedAcrylic, "Frosted Acrylic"),
                             (SurfaceStyle::SolidMatte, "Solid Matte"),
                         ] {
                             if choice_chip(ui, pal, s.surface_style == style, label).clicked() {
@@ -899,7 +899,7 @@ impl OpaqueSettingsState {
                         }
                     });
                     let desc = match s.surface_style {
-                        SurfaceStyle::Glass => {
+                        SurfaceStyle::FrostedAcrylic => {
                             "Frosted translucent acrylic with crisp specular edges."
                         }
                         SurfaceStyle::SolidMatte => {
@@ -1190,7 +1190,7 @@ impl OpaqueSettingsState {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Keeps original app icons inside a card matching your Appearance Surface Style (Cristal Glass or Solid Matte).",
+                                    "Keeps original app icons inside a card matching your Appearance Surface Style (Frosted Acrylic or Solid Matte).",
                                 )
                                 .size(11.5)
                                 .color(pal.muted_ink),

@@ -79,15 +79,15 @@ impl Default for WallpaperFit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceStyle {
-    #[serde(alias = "steam")]
-    Glass,
+    #[serde(alias = "steam", alias = "glass", alias = "acrylic", alias = "frosted")]
+    FrostedAcrylic,
     #[serde(alias = "xbox_series")]
     SolidMatte,
 }
 
 impl Default for SurfaceStyle {
     fn default() -> Self {
-        Self::Glass
+        Self::FrostedAcrylic
     }
 }
 
@@ -168,7 +168,7 @@ impl Default for LauncherSettings {
             fill_autohide_taskbar: true,
             eco_sleep_enabled: true,
             settings_theme: SettingsTheme::Auto,
-            surface_style: SurfaceStyle::Glass,
+            surface_style: SurfaceStyle::FrostedAcrylic,
             sync_accent_with_wallpaper: true,
             custom_accent_rgb: [37, 99, 235],
             bg_brightness: 0,

@@ -148,7 +148,7 @@ impl ControllerNotice {
         let a = (a_f * 255.0) as u8;
 
         let (fill_col, border_col, rounding) = match surface_style {
-            SurfaceStyle::Glass => (
+            SurfaceStyle::FrostedAcrylic => (
                 premul(14, 17, 24, ((140.0 + 70.0 * clarity) * a_f) as u8),
                 premul(255, 255, 255, (74.0 * a_f) as u8),
                 Rounding::same(12.0),
@@ -294,35 +294,42 @@ pub fn render_gamepad_icon_sdf() -> ColorImage {
                 for sx in 0..SS {
                     let x = ((px_i as f32 + (sx as f32 + 0.5) / SS as f32) / SZ as f32) * 2.0 - 1.0;
 
-                    // Sleek ergonomic controller outline
-                    let d_shoulders = sd_capsule(x, y, -0.34, -0.18, 0.34, -0.18, 0.185);
-                    let d_center = sd_rbox(x, y, 0.0, -0.09, 0.31, 0.145, 0.08);
-                    let d_lgrip = sd_capsule(x, y, -0.38, -0.15, -0.57, 0.34, 0.135);
-                    let d_rgrip = sd_capsule(x, y, 0.38, -0.15, 0.57, 0.34, 0.135);
-                    let d_raw = smin(smin(d_shoulders, d_center, 0.06), d_lgrip.min(d_rgrip), 0.075);
-                    let d_arch = sd_circle(x, y, 0.0, 0.42, 0.31);
-                    let d_body = smax(d_raw, -d_arch, 0.05);
+                    let gy = y - 0.03;
+                    // Xbox / Steam-style solid sculpted gamepad silhouette
+                    let d_shoulders = sd_capsule(x, gy, -0.35, -0.22, 0.35, -0.22, 0.24);
+                    let d_bridge = sd_rbox(x, gy, 0.0, -0.06, 0.38, 0.18, 0.12);
+                    let d_lgrip = sd_capsule(x, gy, -0.39, -0.14, -0.60, 0.38, 0.185);
+                    let d_rgrip = sd_capsule(x, gy, 0.39, -0.14, 0.60, 0.38, 0.185);
+                    let d_raw = smin(
+                        smin(d_shoulders, d_bridge, 0.09),
+                        d_lgrip.min(d_rgrip),
+                        0.10,
+                    );
+                    let d_arch = sd_circle(x, gy, 0.0, 0.52, 0.38);
+                    let d_body = smax(d_raw, -d_arch, 0.07);
 
-                    // Crisp 1.6px-equivalent wireframe rim + soft frosted core
-                    let fill_cov = cov(d_body) * 0.18;
-                    let rim_cov = cov(d_body.abs() - 0.048);
-
+                    // Generous negative-space cutouts that read cleanly at 20x20px
                     // Left D-pad cross
-                    let d_dh = sd_capsule(x, y, -0.39, -0.13, -0.21, -0.13, 0.032);
-                    let d_dv = sd_capsule(x, y, -0.30, -0.22, -0.30, -0.04, 0.032);
-                    let dpad_cov = cov(d_dh.min(d_dv));
+                    let d_dh = sd_capsule(x, gy, -0.46, -0.08, -0.22, -0.08, 0.042);
+                    let d_dv = sd_capsule(x, gy, -0.34, -0.20, -0.34, 0.04, 0.042);
+                    let d_dpad = d_dh.min(d_dv);
 
-                    // Right ABXY 4-button diamond
-                    let d_b1 = sd_circle(x, y, 0.30, -0.225, 0.042);
-                    let d_b2 = sd_circle(x, y, 0.30, -0.035, 0.042);
-                    let d_b3 = sd_circle(x, y, 0.205, -0.13, 0.042);
-                    let d_b4 = sd_circle(x, y, 0.395, -0.13, 0.042);
-                    let btn_cov = cov(d_b1.min(d_b2).min(d_b3).min(d_b4));
+                    // Right ABXY 4-button diamond (well-separated crisp dots)
+                    let cx = 0.35_f32;
+                    let cy = -0.08_f32;
+                    let sp = 0.125_f32;
+                    let br = 0.048_f32;
+                    let d_b1 = sd_circle(x, gy, cx, cy - sp, br);
+                    let d_b2 = sd_circle(x, gy, cx, cy + sp, br);
+                    let d_b3 = sd_circle(x, gy, cx - sp, cy, br);
+                    let d_b4 = sd_circle(x, gy, cx + sp, cy, br);
+                    let d_btns = d_b1.min(d_b2).min(d_b3).min(d_b4);
 
-                    // Subtle center guide indicator
-                    let guide_cov = cov(sd_circle(x, y, 0.0, -0.20, 0.036)) * 0.85;
-
-                    let alpha = fill_cov.max(rim_cov).max(dpad_cov).max(btn_cov).max(guide_cov);
+                    // Subtle top Xbox/Steam guide dot
+                    let d_guide = sd_circle(x, gy, 0.0, -0.22, 0.044);
+                    let d_cutouts = d_dpad.min(d_btns).min(d_guide);
+                    let d_final = d_body.max(-d_cutouts);
+                    let alpha = cov(d_final);
                     sum[0] += alpha;
                     sum[1] += alpha;
                     sum[2] += alpha;

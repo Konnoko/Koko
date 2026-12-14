@@ -1,5 +1,5 @@
 [package]
-name = "koko-launcher"
+name = "Koko"
 version = "2.0.0"
 edition = "2021"
 description = "Lightweight Windows desktop application & game launcher rewritten in Rust"
