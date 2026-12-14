@@ -1,0 +1,1038 @@
+use std::path::PathBuf;
+
+#[cfg(windows)]
+mod win_impl {
+    use std::collections::HashMap;
+    use std::ffi::{c_void, OsStr};
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use windows::core::{GUID, HRESULT, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, MonitorFromPoint,
+        MonitorFromWindow, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+        HBITMAP, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, IBindCtx, CLSCTX_ALL,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
+    use windows::Win32::UI::Shell::{
+        ITaskbarList, TaskbarList, FOLDERID_Documents, KNOWN_FOLDER_FLAG, SHAppBarMessage,
+        SHDefExtractIconW, SHGetFileInfoW, SHGetKnownFolderPath, SHParseDisplayName,
+        SHQueryUserNotificationState, ShellExecuteW, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA,
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEINFOW, SHGFI_ICON,
+        SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, FindWindowW, GetClassNameW, GetForegroundWindow, GetIconInfo,
+        GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, IsZoomed, GWL_EXSTYLE, HICON, ICONINFO, SW_SHOWNORMAL, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetImageList(
+            i_image_list: i32,
+            riid: *const GUID,
+            ppv_obj: *mut *mut c_void,
+        ) -> HRESULT;
+    }
+
+    // IID_IImageList = {46EB5926-582E-4017-9FDF-E8998DAA0950}
+    const IID_IIMAGE_LIST: GUID = GUID::from_values(
+        0x46EB5926,
+        0x582E,
+        0x4017,
+        [0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50],
+    );
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn documents_dir() -> PathBuf {
+        unsafe {
+            if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Documents, KNOWN_FOLDER_FLAG(0), None)
+            {
+                let s = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if !s.is_empty() {
+                    return PathBuf::from(s);
+                }
+            }
+        }
+        std::env::var_os("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Documents"))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn play_memory_wav(bytes: &'static [u8]) {
+        unsafe {
+            let ptr = bytes.as_ptr() as *const u16;
+            let _ = PlaySoundW(PCWSTR(ptr), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
+    }
+
+    pub fn acquire_single_instance() -> bool {
+        static MUTEX_HOLD: OnceLock<usize> = OnceLock::new();
+        let name = to_wide("Local\\Koko.Launcher.Rust.SingleInstance");
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()));
+            match handle {
+                Ok(h) => {
+                    if windows::Win32::Foundation::GetLastError().0 == 183 {
+                        let _ = CloseHandle(h);
+                        false
+                    } else {
+                        let _ = MUTEX_HOLD.set(h.0 as usize);
+                        true
+                    }
+                }
+                Err(_) => true,
+            }
+        }
+    }
+
+    pub fn trim_working_set() {
+        unsafe {
+            let proc = GetCurrentProcess();
+            let _ = SetProcessWorkingSetSizeEx(proc, usize::MAX, usize::MAX, Default::default());
+        }
+    }
+
+    pub fn set_taskbar_visible(visible: bool) {
+        static KOKO_HWND: AtomicIsize = AtomicIsize::new(0);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mut hwnd_val = KOKO_HWND.load(Ordering::Relaxed);
+            if hwnd_val == 0 {
+                let own_pid = GetCurrentProcessId();
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null() {
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(fg, Some(&mut pid));
+                    if pid == own_pid {
+                        hwnd_val = fg.0 as isize;
+                    }
+                }
+                if hwnd_val == 0 {
+                    let title = to_wide("Koko");
+                    if let Ok(found) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                        let mut pid: u32 = 0;
+                        GetWindowThreadProcessId(found, Some(&mut pid));
+                        if pid == own_pid {
+                            hwnd_val = found.0 as isize;
+                        }
+                    }
+                }
+                if hwnd_val != 0 {
+                    KOKO_HWND.store(hwnd_val, Ordering::Relaxed);
+                }
+            }
+            if hwnd_val == 0 {
+                return;
+            }
+            let hwnd = HWND(hwnd_val as *mut c_void);
+            if let Ok(tb) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_ALL) {
+                if tb.HrInit().is_ok() {
+                    if visible {
+                        let _ = tb.AddTab(hwnd);
+                    } else {
+                        let _ = tb.DeleteTab(hwnd);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn desktop_in_front() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return true;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == std::process::id() || is_transparent_or_hud_overlay(fg) {
+                return true;
+            }
+            let mut buf = [0u16; MAX_PATH as usize];
+            let len = GetClassNameW(fg, &mut buf);
+            if len <= 0 {
+                return false;
+            }
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "SHELLDLL_DefView"
+                    | "SysListView32"
+                    | "ConsoleWindowClass"
+                    | "CASCADIA_HOSTING_WINDOW_CLASS"
+            )
+        }
+    }
+
+    unsafe fn is_transparent_or_hud_overlay(hwnd: HWND) -> bool {
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+            return true;
+        }
+        let mut cls_buf = [0u16; MAX_PATH as usize];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+        let cls = if cls_len > 0 {
+            String::from_utf16_lossy(&cls_buf[..cls_len as usize]).to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let mut title_buf = [0u16; MAX_PATH as usize];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize]).to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        if cls.contains("cef-osc-widget")
+            || cls.contains("nvidia")
+            || cls == "windows.ui.core.corewindow"
+            || cls == "xamlexplorerhostislandwindow"
+            || cls == "toplevelwindowforoverflowxamlisland"
+            || cls == "multitaskingviewframe"
+            || cls == "tasklistthumbnailwnd"
+            || cls == "foregroundstaging"
+            || cls == "nativehwndhost"
+            || title.contains("nvidia geforce overlay")
+            || title.contains("nvidia overlay")
+            || title.contains("nvidia share")
+            || title.contains("geforce experience")
+        {
+            return true;
+        }
+        // Layered fullscreen-sized windows with overlay/HUD class names
+        if (ex_style & WS_EX_LAYERED.0) != 0
+            && (title.is_empty() || cls.contains("overlay") || title.contains("overlay"))
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn is_fullscreen_busy() -> bool {
+        if desktop_in_front() {
+            return false;
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+                return false;
+            }
+            if is_transparent_or_hud_overlay(fg) {
+                return false;
+            }
+
+            let mut cls_buf = [0u16; MAX_PATH as usize];
+            let cls_len = GetClassNameW(fg, &mut cls_buf);
+            let cls = if cls_len > 0 {
+                String::from_utf16_lossy(&cls_buf[..cls_len as usize]).to_ascii_lowercase()
+            } else {
+                String::new()
+            };
+            // File Explorer should never sleep the launcher UI
+            if cls == "cabinetwclass" || cls == "explorewclass" {
+                return false;
+            }
+
+            if let Ok(state) = SHQueryUserNotificationState() {
+                if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                    return true;
+                }
+                if state == QUNS_BUSY && !IsZoomed(fg).as_bool() {
+                    // QUNS_BUSY alone can fire transiently on shell events; verify window actually covers monitor
+                }
+            }
+
+            let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+            let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if fg_mon != primary_mon {
+                return false;
+            }
+            if IsZoomed(fg).as_bool() {
+                return true;
+            }
+            let mut wr = RECT::default();
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowRect(fg, &mut wr).is_ok() && GetMonitorInfoW(fg_mon, &mut mi).as_bool() {
+                let mw = (mi.rcWork.right - mi.rcWork.left).max(1);
+                let mh = (mi.rcWork.bottom - mi.rcWork.top).max(1);
+                let ww = (wr.right - wr.left).max(0);
+                let wh = (wr.bottom - wr.top).max(0);
+                if ww * 100 >= mw * 96 && wh * 100 >= mh * 96 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_taskbar_autohide() -> bool {
+        unsafe {
+            let mut abd = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                ..Default::default()
+            };
+            let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+            (state & (ABS_AUTOHIDE as usize)) != 0
+        }
+    }
+
+    pub fn launch_target(target: &str) -> Result<(), String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("Empty launch path".into());
+        }
+        if trimmed.to_ascii_lowercase().starts_with("shell:") {
+            Command::new("explorer.exe")
+                .arg(trimmed)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let op = to_wide("open");
+        let file = to_wide(trimmed);
+        let dir = Path::new(trimmed)
+            .parent()
+            .and_then(|p| p.to_str())
+            .map(to_wide);
+
+        unsafe {
+            let h = ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                SW_SHOWNORMAL,
+            );
+            if (h.0 as isize) <= 32 {
+                return Err(format!("ShellExecuteW failed with code {}", h.0 as isize));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu
+            .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .map_err(|e| e.to_string())?;
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd = format!("\"{}\" --autostart", exe.display());
+            key.set_value("Koko", &cmd).map_err(|e| e.to_string())?;
+        } else {
+            let _ = key.delete_value("Koko");
+        }
+        Ok(())
+    }
+
+    pub fn is_start_with_windows_enabled() -> bool {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .and_then(|k| k.get_value::<String, _>("Koko"))
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn is_windows_dark_theme() -> bool {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") {
+            if let Ok(v) = key.get_value::<u32, _>("AppsUseLightTheme") {
+                return v == 0;
+            }
+            if let Ok(v) = key.get_value::<u32, _>("SystemUsesLightTheme") {
+                return v == 0;
+            }
+        }
+        false
+    }
+
+    pub fn current_windows_wallpaper_path() -> Option<PathBuf> {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu.open_subkey(r"Control Panel\Desktop") {
+            if let Ok(p) = key.get_value::<String, _>("WallPaper") {
+                let pb = PathBuf::from(p.trim());
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let transcoded = PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Themes")
+                .join("TranscodedWallpaper");
+            if transcoded.is_file() {
+                return Some(transcoded);
+            }
+        }
+        None
+    }
+
+    fn expand_env_vars(input: &str) -> String {
+        let mut out = input.trim().trim_matches('"').to_string();
+        for key in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "ProgramW6432",
+            "USERPROFILE",
+            "SystemRoot",
+            "WINDIR",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                let token = format!("%{key}%");
+                loop {
+                    if let Some(pos) = out.to_ascii_lowercase().find(&token.to_ascii_lowercase()) {
+                        out.replace_range(pos..pos + token.len(), &val);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_icon_location_str(raw: &str) -> (String, i32) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return (String::new(), 0);
+        }
+        if let Some((left, right)) = trimmed.rsplit_once(',') {
+            if let Ok(idx) = right.trim().parse::<i32>() {
+                return (expand_env_vars(left), idx);
+            }
+        }
+        (expand_env_vars(trimmed), 0)
+    }
+
+    fn parse_lnk_binary(path: &Path) -> Option<(String, String, i32)> {
+        let data = std::fs::read(path).ok()?;
+        if data.len() < 76 || u32::from_le_bytes(data[0..4].try_into().ok()?) != 0x4C {
+            return None;
+        }
+        let flags = u32::from_le_bytes(data[0x14..0x18].try_into().ok()?);
+        let icon_index = i32::from_le_bytes(data[0x38..0x3C].try_into().ok()?);
+        let mut pos = 76usize;
+
+        if (flags & 0x01) != 0 {
+            if pos + 2 > data.len() {
+                return None;
+            }
+            let id_size = u16::from_le_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
+            pos = pos.checked_add(2 + id_size)?;
+        }
+
+        let mut target_path = String::new();
+        if (flags & 0x02) != 0 {
+            if pos + 4 > data.len() {
+                return None;
+            }
+            let info_start = pos;
+            let info_size = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+            if info_start + info_size <= data.len() && info_size >= 0x1C {
+                let hdr_size =
+                    u32::from_le_bytes(data[info_start + 4..info_start + 8].try_into().ok()?)
+                        as usize;
+                let info_flags =
+                    u32::from_le_bytes(data[info_start + 8..info_start + 12].try_into().ok()?);
+                if (info_flags & 0x01) != 0 {
+                    if hdr_size >= 0x24 && info_size >= 0x24 {
+                        let uni_off = u32::from_le_bytes(
+                            data[info_start + 0x1C..info_start + 0x20]
+                                .try_into()
+                                .ok()?,
+                        ) as usize;
+                        if uni_off > 0 && info_start + uni_off < data.len() {
+                            target_path = read_utf16_cstr(&data[info_start + uni_off..]);
+                        }
+                    }
+                    if target_path.is_empty() {
+                        let local_off = u32::from_le_bytes(
+                            data[info_start + 0x10..info_start + 0x14]
+                                .try_into()
+                                .ok()?,
+                        ) as usize;
+                        if local_off > 0 && info_start + local_off < data.len() {
+                            target_path = read_ansi_cstr(&data[info_start + local_off..]);
+                        }
+                    }
+                }
+            }
+            pos = info_start.checked_add(info_size)?;
+        }
+
+        let is_unicode = (flags & 0x80) != 0;
+        let read_str_data = |cursor: &mut usize| -> Option<String> {
+            if *cursor + 2 > data.len() {
+                return None;
+            }
+            let count = u16::from_le_bytes(data[*cursor..*cursor + 2].try_into().ok()?) as usize;
+            *cursor += 2;
+            let byte_len = if is_unicode { count * 2 } else { count };
+            if *cursor + byte_len > data.len() {
+                return None;
+            }
+            let slice = &data[*cursor..*cursor + byte_len];
+            *cursor += byte_len;
+            if is_unicode {
+                let u16s: Vec<u16> = slice
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                Some(String::from_utf16_lossy(&u16s))
+            } else {
+                Some(String::from_utf8_lossy(slice).into_owned())
+            }
+        };
+
+        let mut rel_path = String::new();
+        let mut icon_loc = String::new();
+        if (flags & 0x04) != 0 {
+            let _ = read_str_data(&mut pos);
+        }
+        if (flags & 0x08) != 0 {
+            if let Some(s) = read_str_data(&mut pos) {
+                rel_path = s;
+            }
+        }
+        if (flags & 0x10) != 0 {
+            let _ = read_str_data(&mut pos);
+        }
+        if (flags & 0x20) != 0 {
+            let _ = read_str_data(&mut pos);
+        }
+        if (flags & 0x40) != 0 {
+            if let Some(s) = read_str_data(&mut pos) {
+                icon_loc = s;
+            }
+        }
+
+        if target_path.is_empty() && !rel_path.is_empty() {
+            if let Some(parent) = path.parent() {
+                let cand = parent.join(&rel_path);
+                if cand.exists() {
+                    target_path = cand.to_string_lossy().into_owned();
+                }
+            }
+        }
+
+        Some((
+            expand_env_vars(&target_path),
+            expand_env_vars(&icon_loc),
+            icon_index,
+        ))
+    }
+
+    fn read_utf16_cstr(bytes: &[u8]) -> String {
+        let mut u16s = Vec::new();
+        for c in bytes.chunks_exact(2) {
+            let v = u16::from_le_bytes([c[0], c[1]]);
+            if v == 0 {
+                break;
+            }
+            u16s.push(v);
+        }
+        String::from_utf16_lossy(&u16s)
+    }
+
+    fn read_ansi_cstr(bytes: &[u8]) -> String {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    }
+
+    fn resolve_lnk_via_powershell(lnk_path: &str) -> (String, String, i32) {
+        let quoted = lnk_path.replace('\'', "''");
+        let cmd = format!(
+            "$sc=(New-Object -ComObject WScript.Shell).CreateShortcut('{quoted}'); \
+             Write-Output ($sc.TargetPath + '|' + $sc.IconLocation)"
+        );
+        let out = Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                let text = String::from_utf8_lossy(&o.stdout);
+                if let Some(line) = text.lines().last() {
+                    if let Some((t, il)) = line.split_once('|') {
+                        let (icon_src, icon_idx) = parse_icon_location_str(il);
+                        return (expand_env_vars(t), icon_src, icon_idx);
+                    }
+                }
+            }
+        }
+        (String::new(), String::new(), 0)
+    }
+
+    fn resolve_shortcut_icon_target(path_str: &str) -> (String, i32) {
+        static CACHE: OnceLock<Mutex<HashMap<String, (String, i32)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = path_str.to_ascii_lowercase();
+        if let Ok(guard) = cache.lock() {
+            if let Some(found) = guard.get(&key) {
+                return found.clone();
+            }
+        }
+
+        let mut final_src = expand_env_vars(path_str);
+        let mut icon_idx = 0i32;
+        let low = final_src.to_ascii_lowercase();
+
+        if low.ends_with(".url") {
+            if let Ok(txt) = std::fs::read_to_string(&final_src) {
+                let mut url_icon = String::new();
+                for line in txt.lines() {
+                    let l = line.trim();
+                    if let Some(rest) = l
+                        .strip_prefix("IconFile=")
+                        .or_else(|| l.strip_prefix("iconfile="))
+                    {
+                        url_icon = expand_env_vars(rest);
+                    } else if let Some(rest) = l
+                        .strip_prefix("IconIndex=")
+                        .or_else(|| l.strip_prefix("iconindex="))
+                    {
+                        icon_idx = rest.trim().parse::<i32>().unwrap_or(0);
+                    }
+                }
+                if !url_icon.is_empty() && Path::new(&url_icon).exists() {
+                    final_src = url_icon;
+                }
+            }
+        } else if low.ends_with(".lnk") {
+            let mut parsed = parse_lnk_binary(Path::new(&final_src)).unwrap_or_default();
+            let has_usable_bin = (!parsed.1.is_empty() && Path::new(&parsed.1).exists())
+                || (!parsed.0.is_empty() && Path::new(&parsed.0).exists());
+            if !has_usable_bin {
+                let ps = resolve_lnk_via_powershell(&final_src);
+                if !ps.1.is_empty() || !ps.0.is_empty() {
+                    parsed = ps;
+                }
+            }
+            let (t_path, icon_loc, idx) = parsed;
+            if !icon_loc.is_empty() && Path::new(&icon_loc).exists() {
+                final_src = icon_loc;
+                icon_idx = idx;
+            } else if !t_path.is_empty() && Path::new(&t_path).exists() {
+                final_src = t_path;
+                icon_idx = 0;
+            }
+        }
+
+        if !final_src.to_ascii_lowercase().starts_with("shell:") && !Path::new(&final_src).exists() {
+            let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+            for cand in [
+                PathBuf::from(&win_dir).join(&final_src),
+                PathBuf::from(&win_dir).join("System32").join(&final_src),
+            ] {
+                if cand.is_file() {
+                    final_src = cand.to_string_lossy().into_owned();
+                    break;
+                }
+            }
+        }
+
+        let res = (final_src, icon_idx);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, res.clone());
+        }
+        res
+    }
+
+    fn trim_transparent_padding(w: u32, h: u32, pixels: Vec<u8>) -> (u32, u32, Vec<u8>) {
+        if w < 16 || h < 16 || pixels.len() != (w * h * 4) as usize {
+            return (w, h, pixels);
+        }
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut any = false;
+        for y in 0..h {
+            for x in 0..w {
+                let a = pixels[((y * w + x) * 4 + 3) as usize];
+                if a >= 10 {
+                    any = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if !any {
+            return (w, h, pixels);
+        }
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        if bw * 4 <= w * 3 || bh * 4 <= h * 3 {
+            let side = bw.max(bh).min(w).min(h);
+            let cx = min_x + bw / 2;
+            let cy = min_y + bh / 2;
+            let sx = cx.saturating_sub(side / 2).min(w.saturating_sub(side));
+            let sy = cy.saturating_sub(side / 2).min(h.saturating_sub(side));
+            let mut cropped = vec![0u8; (side * side * 4) as usize];
+            for row in 0..side {
+                let src_off = (((sy + row) * w + sx) * 4) as usize;
+                let dst_off = ((row * side) * 4) as usize;
+                let len = (side * 4) as usize;
+                cropped[dst_off..dst_off + len].copy_from_slice(&pixels[src_off..src_off + len]);
+            }
+            return (side, side, cropped);
+        }
+        (w, h, pixels)
+    }
+
+    unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+        if hicon.is_invalid() {
+            return None;
+        }
+        let mut info = ICONINFO::default();
+        if GetIconInfo(hicon, &mut info).is_err() {
+            return None;
+        }
+        let color_bmp: HBITMAP = info.hbmColor;
+        let mask_bmp: HBITMAP = info.hbmMask;
+
+        let result = if !color_bmp.is_invalid() {
+            let mut bmp = BITMAP::default();
+            let got = GetObjectW(
+                HGDIOBJ(color_bmp.0),
+                size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut _ as *mut c_void),
+            );
+            if got > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
+                let w = bmp.bmWidth as usize;
+                let h = bmp.bmHeight as usize;
+                let mut pixels = vec![0u8; w * h * 4];
+                let mut bmi = BITMAPINFO::default();
+                bmi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: bmp.bmWidth,
+                    biHeight: -bmp.bmHeight, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: 0, // BI_RGB
+                    ..Default::default()
+                };
+                let hdc = GetDC(HWND::default());
+                let lines = GetDIBits(
+                    hdc,
+                    color_bmp,
+                    0,
+                    h as u32,
+                    Some(pixels.as_mut_ptr() as *mut c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                let _ = ReleaseDC(HWND::default(), hdc);
+
+                if lines > 0 {
+                    let mut has_alpha = false;
+                    for px in pixels.chunks_exact_mut(4) {
+                        px.swap(0, 2); // BGRA -> RGBA
+                        if px[3] != 0 {
+                            has_alpha = true;
+                        }
+                    }
+                    if !has_alpha {
+                        for px in pixels.chunks_exact_mut(4) {
+                            if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                                px[3] = 255;
+                            }
+                        }
+                    }
+                    Some(trim_transparent_padding(w as u32, h as u32, pixels))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !color_bmp.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+        }
+        if !mask_bmp.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        }
+        result
+    }
+
+    unsafe fn extract_via_image_list(
+        icon_idx: i32,
+        shil_size: i32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let mut img_list: *mut c_void = std::ptr::null_mut();
+        let hr = SHGetImageList(shil_size, &IID_IIMAGE_LIST, &mut img_list);
+        if hr.is_err() || img_list.is_null() {
+            return None;
+        }
+        let vtable = *(img_list as *const *const *const c_void);
+        let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtable.add(2));
+        let get_icon_fn: unsafe extern "system" fn(
+            *mut c_void,
+            i32,
+            u32,
+            *mut HICON,
+        ) -> HRESULT = std::mem::transmute(*vtable.add(10));
+
+        let mut hicon = HICON::default();
+        let mut out = None;
+        if get_icon_fn(img_list, icon_idx, 0x0000_0001, &mut hicon).is_ok() && !hicon.is_invalid()
+        {
+            out = hicon_to_rgba(hicon);
+            let _ = DestroyIcon(hicon);
+        }
+        let _ = release_fn(img_list);
+        out
+    }
+
+    pub fn extract_file_icon_rgba(target: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let (final_src, icon_index) = resolve_shortcut_icon_target(target);
+        if final_src.is_empty() || final_src.to_ascii_lowercase().starts_with("steam://") {
+            return None;
+        }
+        let low = final_src.to_ascii_lowercase();
+
+        if low.ends_with(".png")
+            || low.ends_with(".jpg")
+            || low.ends_with(".jpeg")
+            || low.ends_with(".webp")
+            || low.ends_with(".bmp")
+        {
+            if let Ok(img) = image::open(&final_src) {
+                let resized = if img.width() > 256 || img.height() > 256 {
+                    img.resize(256, 256, image::imageops::FilterType::Lanczos3)
+                } else {
+                    img
+                };
+                let rgba = resized.to_rgba8();
+                return Some((rgba.width(), rgba.height(), rgba.into_raw()));
+            }
+        }
+
+        let wide = to_wide(&final_src);
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+            // 1) SHDefExtractIconW at 256x256 directly from resolved .exe / .ico / .dll
+            let mut small_fallback: Option<(u32, u32, Vec<u8>)> = None;
+            if low.ends_with(".exe") || low.ends_with(".ico") || low.ends_with(".dll") {
+                let mut hicon = HICON::default();
+                let hr = SHDefExtractIconW(
+                    PCWSTR(wide.as_ptr()),
+                    icon_index,
+                    0,
+                    Some(&mut hicon),
+                    None,
+                    256,
+                );
+                if hr.is_ok() && !hicon.is_invalid() {
+                    let rgba = hicon_to_rgba(hicon);
+                    let _ = DestroyIcon(hicon);
+                    if let Some((w, h, px)) = rgba {
+                        if w >= 96 && h >= 96 {
+                            return Some((w, h, px));
+                        }
+                        if w >= 32 && h >= 32 {
+                            small_fallback = Some((w, h, px));
+                        }
+                    }
+                }
+            }
+
+            // 2) shell:AppsFolder PIDL -> SHIL_JUMBO (256x256)
+            if low.starts_with("shell:") {
+                let mut pidl = std::ptr::null_mut();
+                if SHParseDisplayName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>, &mut pidl, 0, None)
+                    .is_ok()
+                    && !pidl.is_null()
+                {
+                    let mut sfi = SHFILEINFOW::default();
+                    let ok = SHGetFileInfoW(
+                        PCWSTR(pidl as *const u16),
+                        FILE_FLAGS_AND_ATTRIBUTES(0),
+                        Some(&mut sfi),
+                        size_of::<SHFILEINFOW>() as u32,
+                        SHGFI_PIDL | SHGFI_SYSICONINDEX,
+                    );
+                    if ok != 0 {
+                        if let Some(rgba) = extract_via_image_list(sfi.iIcon, 4) {
+                            CoTaskMemFree(Some(pidl as *const c_void));
+                            return Some(rgba);
+                        }
+                    }
+                    let mut sfi2 = SHFILEINFOW::default();
+                    let ok2 = SHGetFileInfoW(
+                        PCWSTR(pidl as *const u16),
+                        FILE_FLAGS_AND_ATTRIBUTES(0),
+                        Some(&mut sfi2),
+                        size_of::<SHFILEINFOW>() as u32,
+                        SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON,
+                    );
+                    CoTaskMemFree(Some(pidl as *const c_void));
+                    if ok2 != 0 && !sfi2.hIcon.is_invalid() {
+                        let rgba = hicon_to_rgba(sfi2.hIcon);
+                        let _ = DestroyIcon(sfi2.hIcon);
+                        if rgba.is_some() {
+                            return rgba;
+                        }
+                    }
+                }
+            }
+
+            // 3) System Image List (SHIL_JUMBO = 4 -> 256x256, then SHIL_EXTRALARGE = 2 -> 48x48)
+            let mut sfi = SHFILEINFOW::default();
+            let ok = SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut sfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX,
+            );
+            if ok != 0 {
+                if let Some((w, h, px)) = extract_via_image_list(sfi.iIcon, 4) {
+                    if w >= 96 && h >= 96 {
+                        return Some((w, h, px));
+                    }
+                    if small_fallback.as_ref().map_or(true, |(bw, _, _)| w > *bw) {
+                        small_fallback = Some((w, h, px));
+                    }
+                }
+                if small_fallback.is_none() {
+                    if let Some((w, h, px)) = extract_via_image_list(sfi.iIcon, 2) {
+                        small_fallback = Some((w, h, px));
+                    }
+                }
+            }
+
+            if small_fallback.is_some() {
+                return small_fallback;
+            }
+
+            // 4) Last-resort standard shell icon
+            let mut sfi_fallback = SHFILEINFOW::default();
+            let ok_fb = SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut sfi_fallback),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            );
+            if ok_fb != 0 && !sfi_fallback.hIcon.is_invalid() {
+                let rgba = hicon_to_rgba(sfi_fallback.hIcon);
+                let _ = DestroyIcon(sfi_fallback.hIcon);
+                return rgba;
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(windows))]
+mod win_impl {
+    use std::path::PathBuf;
+
+    pub fn documents_dir() -> PathBuf {
+        std::env::var_os("HOME")
+            .map(|p| PathBuf::from(p).join("Documents"))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    pub fn play_memory_wav(_bytes: &'static [u8]) {}
+    pub fn acquire_single_instance() -> bool { true }
+    pub fn trim_working_set() {}
+    pub fn set_taskbar_visible(_visible: bool) {}
+    pub fn desktop_in_front() -> bool { true }
+    pub fn is_fullscreen_busy() -> bool { false }
+    pub fn is_taskbar_autohide() -> bool { false }
+    pub fn launch_target(target: &str) -> Result<(), String> {
+        let _ = target;
+        Ok(())
+    }
+    pub fn set_start_with_windows(_enabled: bool) -> Result<(), String> { Ok(()) }
+    pub fn is_start_with_windows_enabled() -> bool { false }
+    pub fn is_windows_dark_theme() -> bool { false }
+    pub fn current_windows_wallpaper_path() -> Option<PathBuf> { None }
+    pub fn extract_file_icon_rgba(_target: &str) -> Option<(u32, u32, Vec<u8>)> { None }
+}
+
+pub use win_impl::*;
+
+pub fn discover_browsers() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let candidates = [
+        (
+            "Brave",
+            [
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+                r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
+            ],
+        ),
+        (
+            "Microsoft Edge",
+            [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ],
+        ),
+        (
+            "Firefox",
+            [
+                r"C:\Program Files\Mozilla Firefox\firefox.exe",
+                r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+            ],
+        ),
+    ];
+    for (name, paths) in candidates {
+        if let Some(p) = paths.iter().find(|p| PathBuf::from(p).is_file()) {
+            found.push((name.to_string(), (*p).to_string()));
+        }
+    }
+    found
+}

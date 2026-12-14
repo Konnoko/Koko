@@ -1,0 +1,3886 @@
+pub mod controller_notice;
+pub mod onboarding;
+pub mod settings;
+
+use crate::accent::{
+    adapt_accent_for_theme, extract_accent_from_image_file, smooth_lerp_rgb, DEFAULT_ACCENT,
+};
+use crate::audio::{play_sound, SoundKind};
+use crate::config::{
+    AppPaths, IconColorStyle, LauncherConfig, MusicPosition, SettingsTheme, SurfaceStyle,
+    TileItem, WallpaperFit,
+};
+use crate::live_wallpaper::LiveWallpaperEngine;
+use crate::media::{read_system_media, send_media_command, MediaCommand, MediaInfo};
+use crate::steam::fetch_steam_cover;
+use crate::weather::{fetch_weather, WeatherData, WeatherIconKind};
+use crate::windows_api::{
+    current_windows_wallpaper_path, desktop_in_front, extract_file_icon_rgba, is_fullscreen_busy,
+    is_taskbar_autohide, is_windows_dark_theme, launch_target, set_taskbar_visible,
+    trim_working_set,
+};
+use crate::xinput_pad::{
+    BatteryStatus, XboxPad, PAD_A, PAD_B, PAD_DIRECTIONS, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_UP,
+};
+use controller_notice::{render_gamepad_icon_sdf, ControllerNotice};
+use eframe::egui::{
+    self, Color32, ColorImage, FontId, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle,
+    TextureOptions, Vec2,
+};
+use onboarding::{OnboardingAction, OnboardingWizard};
+use settings::{BackgroundJobResult, EditTileModal, OpaqueSettingsState};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusSection {
+    Apps,
+    Games,
+}
+
+#[derive(Clone)]
+struct AppIconEntry {
+    tex: TextureHandle,
+    bg: Color32,
+    full_bleed: bool,
+}
+
+#[derive(Clone)]
+struct DragReorderState {
+    section: FocusSection,
+    src_idx: usize,
+    name: String,
+    path: String,
+    icon: String,
+    ghost_app: Option<AppIconEntry>,
+    grab_offset: Vec2,
+    card_size: Vec2,
+    hover_target_idx: Option<usize>,
+}
+
+struct PadSnapshot {
+    connected: bool,
+    buttons: u16,
+    battery: Option<BatteryStatus>,
+}
+
+enum MediaWorkerCmd {
+    Command(MediaCommand, f64),
+}
+
+pub struct KokoApp {
+    paths: AppPaths,
+    config: LauncherConfig,
+    settings_ui: OpaqueSettingsState,
+
+    // On-demand texture caches (LRU-bounded, decoded off-UI thread)
+    textures: HashMap<String, Option<TextureHandle>>,
+    texture_last_used: HashMap<String, u64>,
+    texture_decoded_w: HashMap<String, u32>,
+    cover_pending: HashSet<String>,
+    cover_decode_tx: Sender<(String, u32)>,
+    cover_decode_rx: Receiver<(String, u32, Option<ColorImage>)>,
+    frame_counter: u64,
+    app_icons: HashMap<String, Option<AppIconEntry>>,
+    last_icon_style_key: String,
+
+    // Drag-to-reorder & kinetic scroll tracking
+    drag_state: Option<DragReorderState>,
+    prev_app_slots: Vec<(usize, Rect)>,
+    prev_game_slots: Vec<(usize, Rect)>,
+    cur_app_slots: Vec<(usize, Rect)>,
+    cur_game_slots: Vec<(usize, Rect)>,
+    app_visual_offsets: HashMap<String, Vec2>,
+    game_visual_offsets: HashMap<String, Vec2>,
+    apps_scroll_x: f32,
+    apps_scroll_target: f32,
+    apps_scroll_animating: bool,
+    games_scroll_pos: f32,
+    games_scroll_target: f32,
+    games_scroll_animating: bool,
+    games_scroll_was_grid: bool,
+    last_cols_per_row: usize,
+
+    // Weather
+    weather: Option<WeatherData>,
+    weather_rx: Option<Receiver<Option<WeatherData>>>,
+    last_weather_fetch: Instant,
+
+    // Media (persistent off-UI SMTC watcher; avoids COM thread churn)
+    media: Option<MediaInfo>,
+    media_rx: Receiver<Option<MediaInfo>>,
+    media_cmd_tx: Sender<MediaWorkerCmd>,
+    media_enabled_flag: Arc<AtomicBool>,
+    sleeping_flag: Arc<AtomicBool>,
+    media_synced_at: Instant,
+    music_playing_since_stop: Option<Instant>,
+    music_has_been_active: bool,
+
+    // Theme & wallpaper accent sync
+    windows_dark: bool,
+    last_theme_check: Instant,
+    desktop_accent_rgb: Option<[u8; 3]>,
+    desktop_accent_rx: Option<Receiver<Option<[u8; 3]>>>,
+    last_desktop_accent_check: Instant,
+    live_accent_rgb: Option<[u8; 3]>,
+    current_accent_rgb: [u8; 3],
+
+    // Live Wallpaper
+    live_engine: LiveWallpaperEngine,
+    live_tex: Option<TextureHandle>,
+    live_seq: u64,
+    live_video_size: Option<[u32; 2]>,
+
+    // Controller (polled off-UI thread; repaints UI only on activity)
+    pad_rx: Receiver<PadSnapshot>,
+    pad_enabled_flag: Arc<AtomicBool>,
+    pad_connected: bool,
+    pad_prev_buttons: u16,
+    pad_buttons: u16,
+    pad_battery: Option<BatteryStatus>,
+    notice: ControllerNotice,
+    pad_focus: Option<(FocusSection, usize)>,
+    pad_scroll_pending: bool,
+    pad_preview_until: Option<Instant>,
+    last_pad_repeat: Instant,
+    last_pad_step: Instant,
+    started_at: Instant,
+    first_paint_at: Option<Instant>,
+    startup_done: bool,
+    hub_music_hover_until: Option<Instant>,
+    hub_icon_cache: HashMap<&'static str, TextureHandle>,
+    startup_trim_done: bool,
+    last_working_set_trim: Instant,
+    cached_autohide_taskbar: bool,
+    last_autohide_check: Instant,
+    sleep_wake_thread: Thread,
+    sleeping: bool,
+    modal_on_top: bool,
+    onboarding: Option<OnboardingWizard>,
+}
+
+impl KokoApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths, config: LauncherConfig) -> Self {
+        let style_key = icon_style_cache_key(&config);
+        let pad_enabled_flag = Arc::new(AtomicBool::new(config.settings.controller_enabled));
+        let pad_rx = spawn_pad_watcher(cc.egui_ctx.clone(), Arc::clone(&pad_enabled_flag));
+        let media_enabled_flag = Arc::new(AtomicBool::new(config.settings.show_music_player));
+        let sleeping_flag = Arc::new(AtomicBool::new(false));
+        let (media_cmd_tx, media_rx) = spawn_media_watcher(
+            cc.egui_ctx.clone(),
+            Arc::clone(&media_enabled_flag),
+            Arc::clone(&sleeping_flag),
+        );
+        let sleep_wake_thread =
+            spawn_sleep_watcher(cc.egui_ctx.clone(), Arc::clone(&sleeping_flag));
+        let (cover_decode_tx, cover_decode_rx) = spawn_cover_loader(cc.egui_ctx.clone());
+        let live_engine = LiveWallpaperEngine::new(cc.egui_ctx.clone());
+        let windows_dark = is_windows_dark_theme();
+        let onboarding = if !config.settings.onboarding_completed {
+            Some(OnboardingWizard::new(&config))
+        } else {
+            None
+        };
+        let mut app = Self {
+            paths,
+            config,
+            settings_ui: OpaqueSettingsState::default(),
+            textures: HashMap::new(),
+            texture_last_used: HashMap::new(),
+            texture_decoded_w: HashMap::new(),
+            cover_pending: HashSet::new(),
+            cover_decode_tx,
+            cover_decode_rx,
+            frame_counter: 0,
+            app_icons: HashMap::new(),
+            last_icon_style_key: style_key,
+            drag_state: None,
+            prev_app_slots: Vec::new(),
+            prev_game_slots: Vec::new(),
+            cur_app_slots: Vec::new(),
+            cur_game_slots: Vec::new(),
+            app_visual_offsets: HashMap::new(),
+            game_visual_offsets: HashMap::new(),
+            apps_scroll_x: 0.0,
+            apps_scroll_target: 0.0,
+            apps_scroll_animating: false,
+            games_scroll_pos: 0.0,
+            games_scroll_target: 0.0,
+            games_scroll_animating: false,
+            games_scroll_was_grid: false,
+            last_cols_per_row: 1,
+            weather: None,
+            weather_rx: None,
+            last_weather_fetch: Instant::now() - Duration::from_secs(3600),
+            media: None,
+            media_rx,
+            media_cmd_tx,
+            media_enabled_flag,
+            sleeping_flag,
+            media_synced_at: Instant::now(),
+            music_playing_since_stop: None,
+            music_has_been_active: false,
+            windows_dark,
+            last_theme_check: Instant::now(),
+            desktop_accent_rgb: None,
+            desktop_accent_rx: None,
+            last_desktop_accent_check: Instant::now() - Duration::from_secs(60),
+            live_accent_rgb: None,
+            current_accent_rgb: DEFAULT_ACCENT,
+            live_engine,
+            live_tex: None,
+            live_seq: 0,
+            live_video_size: None,
+            pad_rx,
+            pad_enabled_flag,
+            pad_connected: false,
+            pad_prev_buttons: 0,
+            pad_buttons: 0,
+            pad_battery: None,
+            notice: ControllerNotice::default(),
+            pad_focus: None,
+            pad_scroll_pending: false,
+            pad_preview_until: None,
+            last_pad_repeat: Instant::now(),
+            last_pad_step: Instant::now() - Duration::from_secs(1),
+            started_at: Instant::now(),
+            first_paint_at: None,
+            startup_done: false,
+            hub_music_hover_until: None,
+            hub_icon_cache: HashMap::new(),
+            startup_trim_done: false,
+            last_working_set_trim: Instant::now(),
+            cached_autohide_taskbar: is_taskbar_autohide(),
+            last_autohide_check: Instant::now(),
+            sleep_wake_thread,
+            sleeping: false,
+            modal_on_top: false,
+            onboarding,
+        };
+        app.trigger_weather_fetch();
+        app.trigger_desktop_accent_scan();
+        app
+    }
+
+    fn trigger_desktop_accent_scan(&mut self) {
+        if !self.config.settings.sync_accent_with_wallpaper || self.desktop_accent_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.desktop_accent_rx = Some(rx);
+        self.last_desktop_accent_check = Instant::now();
+        thread::spawn(move || {
+            let accent = current_windows_wallpaper_path()
+                .and_then(|p| extract_accent_from_image_file(&p));
+            let _ = tx.send(accent);
+        });
+    }
+
+    fn settings_dark_mode(&self) -> bool {
+        match self.config.settings.settings_theme {
+            SettingsTheme::Auto => self.windows_dark,
+            SettingsTheme::Light => false,
+            SettingsTheme::Dark => true,
+        }
+    }
+
+    fn effective_accent(&self, dark_mode: bool) -> Color32 {
+        let base = if self.config.settings.sync_accent_with_wallpaper {
+            self.current_accent_rgb
+        } else {
+            self.config.settings.custom_accent_rgb
+        };
+        adapt_accent_for_theme(base, dark_mode)
+    }
+
+    fn trigger_weather_fetch(&mut self) {
+        if !self.config.settings.show_weather || self.weather_rx.is_some() {
+            return;
+        }
+        let city = self.config.settings.weather_city.clone();
+        let provider = self.config.settings.weather_provider.clone();
+        let (tx, rx) = mpsc::channel();
+        self.weather_rx = Some(rx);
+        self.last_weather_fetch = Instant::now();
+        thread::spawn(move || {
+            let _ = tx.send(fetch_weather(&city, &provider));
+        });
+    }
+
+    fn load_game_texture(&mut self, path: &str, target_w: u32) -> Option<TextureHandle> {
+        if path.is_empty() {
+            return None;
+        }
+        self.texture_last_used
+            .insert(path.to_string(), self.frame_counter);
+        let existing = self.textures.get(path).and_then(|e| e.clone());
+        let decoded_w = self.texture_decoded_w.get(path).copied().unwrap_or(0);
+        let needs_decode = !self.textures.contains_key(path)
+            || (existing.is_some() && decoded_w.abs_diff(target_w) >= 32);
+        if needs_decode && !self.cover_pending.contains(path) {
+            self.cover_pending.insert(path.to_string());
+            let _ = self.cover_decode_tx.send((path.to_string(), target_w));
+        }
+        existing
+    }
+
+    fn load_app_icon(&mut self, ctx: &egui::Context, item: &TileItem) -> Option<AppIconEntry> {
+        let style_key = icon_style_cache_key(&self.config);
+        if style_key != self.last_icon_style_key {
+            self.app_icons.clear();
+            self.last_icon_style_key = style_key;
+        }
+
+        let card_side = f32::from(self.config.settings.app_icon_size) + 28.0;
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let full_px = ((card_side + f32::from(self.config.settings.app_hover_zoom)) * ppp)
+            .round()
+            .clamp(64.0, 256.0) as u32;
+        let cache_key = format!("{}|{}|{}", item.icon, item.path, full_px);
+        if let Some(cached) = self.app_icons.get(&cache_key) {
+            return cached.clone();
+        }
+
+        let raw_rgba: Option<(u32, u32, Vec<u8>)> = if !item.icon.is_empty() {
+            image::open(&item.icon)
+                .ok()
+                .map(|img| {
+                    let resized = if img.width() > 256 || img.height() > 256 {
+                        img.resize(256, 256, image::imageops::FilterType::Lanczos3)
+                    } else {
+                        img
+                    };
+                    let rgba = resized.to_rgba8();
+                    (rgba.width(), rgba.height(), rgba.into_raw())
+                })
+                .or_else(|| extract_file_icon_rgba(&item.path))
+        } else {
+            extract_file_icon_rgba(&item.path)
+        };
+
+        let entry = raw_rgba.map(|(w, h, mut pixels)| {
+            apply_icon_style(&mut pixels, &self.config.settings.app_icon_style);
+            let full_bleed = is_full_bleed_icon(&pixels, w, h);
+            let bg = dominant_card_color(&pixels);
+
+            // Pre-downsample with Lanczos3 to match physical display pixels so GL_LINEAR has zero stair-stepping
+            let target_px = if full_bleed {
+                full_px
+            } else {
+                ((card_side * 0.84 + f32::from(self.config.settings.app_hover_zoom)) * ppp)
+                    .round()
+                    .clamp(56.0, 224.0) as u32
+            };
+            let (tex_w, tex_h, tex_pixels) = if (w > target_px + 4 || h > target_px + 4)
+                && w > 0
+                && h > 0
+            {
+                if let Some(src_img) = image::RgbaImage::from_raw(w, h, pixels.clone()) {
+                    let down = image::imageops::resize(
+                        &src_img,
+                        target_px,
+                        target_px,
+                        image::imageops::FilterType::Lanczos3,
+                    );
+                    (down.width(), down.height(), down.into_raw())
+                } else {
+                    (w, h, pixels)
+                }
+            } else {
+                (w, h, pixels)
+            };
+
+            let ci =
+                ColorImage::from_rgba_unmultiplied([tex_w as usize, tex_h as usize], &tex_pixels);
+            let tex = ctx.load_texture(format!("app_icon::{cache_key}"), ci, TextureOptions::LINEAR);
+            AppIconEntry {
+                tex,
+                bg,
+                full_bleed,
+            }
+        });
+
+        self.app_icons.insert(cache_key, entry.clone());
+        entry
+    }
+
+    fn mark_game_launched(&mut self, name: &str, path: &str) {
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+
+        let vis = self.visible_games();
+        let old_idx = vis.iter().position(|g| g.name == name && g.path == path);
+
+        if let Some(g) = self
+            .config
+            .steam_games
+            .iter_mut()
+            .find(|g| g.name == name && g.path == path)
+        {
+            g.last_played = Some(now_ts);
+        }
+        self.config.steam_games.sort_by(|a, b| {
+            b.last_played
+                .unwrap_or(0.0)
+                .total_cmp(&a.last_played.unwrap_or(0.0))
+        });
+        let _ = self.config.save(&self.paths.config_file);
+
+        if let Some(old_pos) = old_idx {
+            if old_pos > 0 {
+                let cover_w = f32::from(self.config.settings.game_cover_width);
+                let cover_h = cover_w * 0.5;
+                let gap = 24.0_f32;
+                let cols = self.last_cols_per_row.max(1);
+                let is_grid = self.config.settings.game_grid_rows > 1;
+
+                let calc_pos = |idx: usize| -> Vec2 {
+                    if is_grid {
+                        let c = (idx % cols) as f32;
+                        let r = (idx / cols) as f32;
+                        Vec2::new(c * (cover_w + gap), r * (cover_h + 36.0))
+                    } else {
+                        Vec2::new(idx as f32 * (cover_w + gap), 0.0)
+                    }
+                };
+
+                let from_pos = calc_pos(old_pos);
+                let to_pos = calc_pos(0);
+                self.game_visual_offsets
+                    .insert(format!("{name}|{path}"), from_pos - to_pos);
+
+                for (i, item) in vis.iter().enumerate().take(old_pos) {
+                    let prev_slot = calc_pos(i);
+                    let new_slot = calc_pos(i + 1);
+                    self.game_visual_offsets
+                        .insert(format!("{}|{}", item.name, item.path), prev_slot - new_slot);
+                }
+
+                // Smoothly glide camera/scroll to the hero slot without snapping
+                self.games_scroll_target = 0.0;
+                self.games_scroll_animating = true;
+            }
+        }
+    }
+
+    fn reorder_visible_item(
+        &mut self,
+        section: FocusSection,
+        src_name: &str,
+        src_path: &str,
+        target_vis_idx: usize,
+    ) {
+        let list = match section {
+            FocusSection::Apps => &mut self.config.apps,
+            FocusSection::Games => &mut self.config.steam_games,
+        };
+        let Some(src_real) = list
+            .iter()
+            .position(|x| !x.hidden && x.name == src_name && x.path == src_path)
+        else {
+            return;
+        };
+        let vis_real: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| !x.hidden)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(&dst_real) = vis_real.get(target_vis_idx) else {
+            return;
+        };
+        if src_real != dst_real {
+            let item = list.remove(src_real);
+            let insert_at = dst_real.min(list.len());
+            list.insert(insert_at, item);
+            let _ = self.config.save(&self.paths.config_file);
+        }
+    }
+
+    fn poll_background_services(&mut self, ctx: &egui::Context) {
+        let modal_open = self.settings_ui.open
+            || self.settings_ui.edit_modal.is_some()
+            || self.settings_ui.add_choice_open;
+
+        let should_sleep = self.config.settings.eco_sleep_enabled && !modal_open && is_fullscreen_busy();
+        if should_sleep && !self.sleeping {
+            self.sleeping = true;
+            self.drag_state = None;
+            trim_working_set();
+            self.sleeping_flag.store(true, Ordering::Relaxed);
+            self.sleep_wake_thread.unpark();
+        } else if !should_sleep && self.sleeping {
+            self.sleeping = false;
+            self.sleeping_flag.store(false, Ordering::Relaxed);
+        }
+        self.media_enabled_flag
+            .store(self.config.settings.show_music_player && !self.sleeping, Ordering::Relaxed);
+
+        let live_on = self.config.settings.live_wallpaper_enabled
+            && !self.config.settings.live_wallpaper_path.trim().is_empty();
+        let pause_live = self.sleeping
+            || (self.config.settings.live_wallpaper_pause_hidden
+                && !desktop_in_front()
+                && !modal_open);
+        self.live_engine.sync(
+            live_on,
+            self.config.settings.live_wallpaper_path.trim(),
+            self.config.settings.live_wallpaper_fps,
+            self.config.settings.live_wallpaper_volume,
+            self.config.settings.live_wallpaper_muted,
+            pause_live,
+        );
+        if !live_on {
+            self.live_tex = None;
+            self.live_seq = 0;
+            self.live_video_size = None;
+            self.live_accent_rgb = None;
+        } else if let Some(pkt) = self.live_engine.take_latest_frame(self.live_seq) {
+            self.live_seq = pkt.seq;
+            self.live_video_size = Some(pkt.video_size);
+            if let Some(acc) = pkt.accent_rgb {
+                self.live_accent_rgb = Some(acc);
+            }
+            if let Some(tex) = &mut self.live_tex {
+                tex.set(pkt.image, TextureOptions::LINEAR);
+            } else {
+                self.live_tex = Some(ctx.load_texture(
+                    "koko_live_wallpaper",
+                    pkt.image,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        if self.sleeping {
+            return;
+        }
+
+        if self.last_theme_check.elapsed() >= Duration::from_secs(3) {
+            self.last_theme_check = Instant::now();
+            self.windows_dark = is_windows_dark_theme();
+        }
+
+        if let Some(rx) = &self.desktop_accent_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.desktop_accent_rgb = res;
+                self.desktop_accent_rx = None;
+            }
+        }
+        if !live_on
+            && self.config.settings.sync_accent_with_wallpaper
+            && self.last_desktop_accent_check.elapsed() >= Duration::from_secs(15)
+        {
+            self.trigger_desktop_accent_scan();
+        }
+
+        let target_accent = if !self.config.settings.sync_accent_with_wallpaper {
+            DEFAULT_ACCENT
+        } else if live_on {
+            self.live_accent_rgb
+                .or(self.desktop_accent_rgb)
+                .unwrap_or(DEFAULT_ACCENT)
+        } else {
+            self.desktop_accent_rgb.unwrap_or(DEFAULT_ACCENT)
+        };
+        if self.current_accent_rgb != target_accent {
+            self.current_accent_rgb = smooth_lerp_rgb(self.current_accent_rgb, target_accent, 0.20);
+        }
+
+        if let Some(rx) = &self.weather_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.weather = res;
+                self.weather_rx = None;
+            }
+        }
+        let interval =
+            Duration::from_secs(u64::from(self.config.settings.weather_interval_min.max(15)) * 60);
+        if self.last_weather_fetch.elapsed() >= interval {
+            self.trigger_weather_fetch();
+        }
+
+        while let Ok((path, decoded_w, ci_opt)) = self.cover_decode_rx.try_recv() {
+            self.cover_pending.remove(&path);
+            while self.textures.len() >= 48 {
+                if let Some(oldest_key) = self
+                    .textures
+                    .keys()
+                    .min_by_key(|k| self.texture_last_used.get(*k).copied().unwrap_or(0))
+                    .cloned()
+                {
+                    self.textures.remove(&oldest_key);
+                    self.texture_last_used.remove(&oldest_key);
+                    self.texture_decoded_w.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            self.texture_decoded_w.insert(path.clone(), decoded_w);
+            let tex = ci_opt.map(|ci| ctx.load_texture(&path, ci, TextureOptions::LINEAR));
+            self.textures.insert(path, tex);
+        }
+
+        while let Ok(res) = self.media_rx.try_recv() {
+            self.media = res;
+            self.media_synced_at = Instant::now();
+        }
+
+        if !self.startup_trim_done && self.started_at.elapsed() >= Duration::from_secs(4) {
+            self.startup_trim_done = true;
+            self.last_working_set_trim = Instant::now();
+            trim_working_set();
+        } else if self.last_working_set_trim.elapsed() >= Duration::from_secs(45) {
+            self.last_working_set_trim = Instant::now();
+            trim_working_set();
+        }
+
+        self.poll_controller(ctx);
+    }
+
+    fn poll_controller(&mut self, ctx: &egui::Context) {
+        self.pad_enabled_flag
+            .store(self.config.settings.controller_enabled, Ordering::Relaxed);
+        if !self.config.settings.controller_enabled {
+            self.pad_connected = false;
+            self.pad_prev_buttons = 0;
+            self.pad_buttons = 0;
+            self.pad_battery = None;
+            self.pad_focus = None;
+            self.notice.hide();
+            return;
+        }
+
+        let mut got_snapshot = false;
+        while let Ok(snap) = self.pad_rx.try_recv() {
+            got_snapshot = true;
+            if !snap.connected {
+                if self.pad_connected {
+                    self.pad_connected = false;
+                    self.pad_prev_buttons = 0;
+                    self.pad_buttons = 0;
+                    self.pad_battery = None;
+                    self.pad_focus = None;
+                    self.pad_scroll_pending = false;
+                    self.notice.hide();
+                }
+                continue;
+            }
+            if !self.pad_connected {
+                self.pad_connected = true;
+                self.pad_battery = snap.battery.clone();
+                if self.config.settings.controller_sound_enabled {
+                    play_sound(SoundKind::Connect);
+                }
+                if !self.config.settings.top_hub_enabled
+                    && self.config.settings.controller_notify_enabled
+                {
+                    self.notice.trigger_connect(snap.battery.clone());
+                } else {
+                    self.notice.update_battery(snap.battery.clone());
+                }
+            } else if snap.battery.is_some() {
+                self.pad_battery = snap.battery.clone();
+                self.notice.update_battery(snap.battery.clone());
+            }
+            self.pad_buttons = snap.buttons;
+        }
+
+        if !self.pad_connected {
+            return;
+        }
+
+        if !desktop_in_front()
+            || self.settings_ui.open
+            || self.settings_ui.edit_modal.is_some()
+            || self.settings_ui.add_choice_open
+        {
+            self.pad_prev_buttons = self.pad_buttons;
+            return;
+        }
+
+        if !got_snapshot && (self.pad_buttons & PAD_DIRECTIONS) == 0 {
+            return;
+        }
+
+        let buttons = self.pad_buttons;
+        let pressed = buttons & !self.pad_prev_buttons;
+        self.pad_prev_buttons = buttons;
+
+        let dir_pressed = pressed & PAD_DIRECTIONS;
+        let dir_held = buttons & PAD_DIRECTIONS;
+        let now = Instant::now();
+
+        // 145ms edge debounce blocks mechanical D-pad bounce; 420ms hold before auto-repeat ensures 1 press = 1 step
+        let dir = if dir_pressed != 0 {
+            if self.last_pad_step.elapsed() >= Duration::from_millis(145) {
+                self.last_pad_repeat = now + Duration::from_millis(420);
+                self.last_pad_step = now;
+                dir_pressed
+            } else {
+                0
+            }
+        } else if dir_held != 0
+            && now >= self.last_pad_repeat
+            && self.last_pad_step.elapsed() >= Duration::from_millis(145)
+        {
+            self.last_pad_repeat = now + Duration::from_millis(150);
+            self.last_pad_step = now;
+            dir_held
+        } else {
+            0
+        };
+
+        if (pressed & PAD_B) != 0 {
+            self.pad_focus = None;
+            ctx.request_repaint();
+        } else if (pressed & PAD_A) != 0 {
+            if let Some((sec, idx)) = self.pad_focus {
+                let target = match sec {
+                    FocusSection::Apps => self.visible_apps().get(idx).cloned(),
+                    FocusSection::Games => self.visible_games().get(idx).cloned(),
+                };
+                if let Some(tile) = target {
+                    let _ = launch_target(&tile.path);
+                    if sec == FocusSection::Games {
+                        self.mark_game_launched(&tile.name, &tile.path);
+                        self.pad_focus = Some((FocusSection::Games, 0));
+                        self.pad_scroll_pending = true;
+                    }
+                    ctx.request_repaint();
+                }
+            } else {
+                self.move_pad_focus(PAD_RIGHT);
+                ctx.request_repaint();
+            }
+        } else if dir != 0 {
+            self.move_pad_focus(dir);
+            ctx.request_repaint();
+        }
+    }
+
+    fn move_pad_focus(&mut self, dir: u16) {
+        let app_count = self.visible_apps().len();
+        let game_count = self.visible_games().len();
+        let cols = self.last_cols_per_row.max(1);
+        let is_single_row_games = self.config.settings.game_grid_rows == 1;
+
+        if self.pad_focus.is_none() {
+            if game_count > 0 {
+                self.pad_focus = Some((FocusSection::Games, 0));
+                self.pad_scroll_pending = true;
+                if self.config.settings.controller_sound_enabled {
+                    play_sound(SoundKind::GameMove);
+                }
+            } else if app_count > 0 && !self.config.settings.hide_applications {
+                self.pad_focus = Some((FocusSection::Apps, 0));
+                self.pad_scroll_pending = true;
+            }
+            self.games_scroll_animating = false;
+            self.apps_scroll_animating = false;
+            return;
+        }
+
+        let Some((sec, idx)) = self.pad_focus else { return };
+        let prev = self.pad_focus;
+        match sec {
+            FocusSection::Games => {
+                if (dir & PAD_LEFT) != 0 && idx > 0 {
+                    self.pad_focus = Some((FocusSection::Games, idx - 1));
+                } else if (dir & PAD_RIGHT) != 0 && idx + 1 < game_count {
+                    self.pad_focus = Some((FocusSection::Games, idx + 1));
+                } else if (dir & PAD_UP) != 0 {
+                    if !is_single_row_games && idx >= cols {
+                        self.pad_focus = Some((FocusSection::Games, idx - cols));
+                    } else if app_count > 0 && !self.config.settings.hide_applications {
+                        self.pad_focus = Some((FocusSection::Apps, idx.min(app_count - 1)));
+                    }
+                } else if (dir & PAD_DOWN) != 0 && !is_single_row_games && game_count > cols {
+                    let row = idx / cols;
+                    let last_row = (game_count - 1) / cols;
+                    if row < last_row {
+                        self.pad_focus = Some((FocusSection::Games, (idx + cols).min(game_count - 1)));
+                    }
+                }
+            }
+            FocusSection::Apps => {
+                if (dir & PAD_LEFT) != 0 && idx > 0 {
+                    self.pad_focus = Some((FocusSection::Apps, idx - 1));
+                } else if (dir & PAD_RIGHT) != 0 && idx + 1 < app_count {
+                    self.pad_focus = Some((FocusSection::Apps, idx + 1));
+                } else if (dir & PAD_DOWN) != 0 && game_count > 0 {
+                    self.pad_focus = Some((FocusSection::Games, idx.min(game_count - 1)));
+                }
+            }
+        }
+        if self.pad_focus != prev {
+            self.games_scroll_animating = false;
+            self.apps_scroll_animating = false;
+            self.pad_scroll_pending = true;
+            if matches!(self.pad_focus, Some((FocusSection::Games, _)))
+                && self.config.settings.controller_sound_enabled
+            {
+                play_sound(SoundKind::GameMove);
+            }
+        }
+    }
+
+    fn visible_apps(&self) -> Vec<TileItem> {
+        self.config.apps.iter().filter(|a| !a.hidden).cloned().collect()
+    }
+
+    fn visible_games(&self) -> Vec<TileItem> {
+        let limit = self.config.settings.game_visible_limit as usize;
+        let iter = self.config.steam_games.iter().filter(|g| !g.hidden).cloned();
+        if limit > 0 {
+            iter.take(limit).collect()
+        } else {
+            iter.collect()
+        }
+    }
+}
+
+impl eframe::App for KokoApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.settings_ui.quit_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.prev_app_slots = std::mem::take(&mut self.cur_app_slots);
+        self.prev_game_slots = std::mem::take(&mut self.cur_game_slots);
+
+        self.poll_background_services(ctx);
+
+        if self.settings_ui.preview_controller_requested {
+            self.settings_ui.preview_controller_requested = false;
+            if self.config.settings.controller_sound_enabled {
+                play_sound(SoundKind::Connect);
+            }
+            let preview_batt = Some(BatteryStatus {
+                wired: false,
+                percent: Some(84),
+            });
+            if self.config.settings.top_hub_enabled {
+                self.pad_preview_until = Some(Instant::now() + Duration::from_secs(4));
+                self.notice.update_battery(preview_batt);
+            } else {
+                self.notice.trigger_connect(preview_batt);
+            }
+        }
+        if self.settings_ui.weather_refresh_requested {
+            self.settings_ui.weather_refresh_requested = false;
+            self.weather_rx = None;
+            self.trigger_weather_fetch();
+        }
+        if self.settings_ui.rerun_onboarding_requested {
+            self.settings_ui.rerun_onboarding_requested = false;
+            self.onboarding = Some(OnboardingWizard::new(&self.config));
+        }
+
+        let screen = ctx.screen_rect();
+        if screen.width() < 10.0 || screen.height() < 10.0 {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
+
+        if self.first_paint_at.is_none() {
+            self.first_paint_at = Some(Instant::now());
+        }
+        if !self.config.settings.startup_animation_enabled {
+            self.startup_done = true;
+        } else if !self.startup_done {
+            if self
+                .first_paint_at
+                .is_some_and(|t| t.elapsed().as_secs_f32() >= 1.25)
+            {
+                self.startup_done = true;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        // Update active drag target & handle smooth drag release
+        if let Some(drag) = &mut self.drag_state {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(pointer) = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+            {
+                let slots = match drag.section {
+                    FocusSection::Apps => &self.prev_app_slots,
+                    FocusSection::Games => &self.prev_game_slots,
+                };
+                drag.hover_target_idx = slots
+                    .iter()
+                    .min_by(|(_, a), (_, b)| {
+                        a.center()
+                            .distance_sq(pointer)
+                            .total_cmp(&b.center().distance_sq(pointer))
+                    })
+                    .map(|(idx, _)| *idx);
+            }
+            if ctx.input(|i| !i.pointer.primary_down()) {
+                let finished = self.drag_state.take();
+                let pointer = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
+                if let Some(d) = finished {
+                    if let Some(target_idx) = d.hover_target_idx {
+                        let old_list = match d.section {
+                            FocusSection::Apps => self.visible_apps(),
+                            FocusSection::Games => self.visible_games(),
+                        };
+                        let prev_slots = match d.section {
+                            FocusSection::Apps => self.prev_app_slots.clone(),
+                            FocusSection::Games => self.prev_game_slots.clone(),
+                        };
+                        let old_offsets = match d.section {
+                            FocusSection::Apps => self.app_visual_offsets.clone(),
+                            FocusSection::Games => self.game_visual_offsets.clone(),
+                        };
+
+                        self.reorder_visible_item(d.section, &d.name, &d.path, target_idx);
+
+                        let new_list = match d.section {
+                            FocusSection::Apps => self.visible_apps(),
+                            FocusSection::Games => self.visible_games(),
+                        };
+                        let target_offsets = match d.section {
+                            FocusSection::Apps => &mut self.app_visual_offsets,
+                            FocusSection::Games => &mut self.game_visual_offsets,
+                        };
+                        let ghost_min = pointer.map(|p| p - d.grab_offset);
+                        for (new_idx, item) in new_list.iter().enumerate() {
+                            let Some((_, new_slot)) =
+                                prev_slots.iter().find(|(i, _)| *i == new_idx)
+                            else {
+                                continue;
+                            };
+                            let key = format!("{}|{}", item.name, item.path);
+                            if item.name == d.name && item.path == d.path {
+                                if let Some(gm) = ghost_min {
+                                    target_offsets.insert(key, gm - new_slot.min);
+                                }
+                            } else if let Some(old_idx) = old_list
+                                .iter()
+                                .position(|x| x.name == item.name && x.path == item.path)
+                            {
+                                if let Some((_, old_slot)) =
+                                    prev_slots.iter().find(|(i, _)| *i == old_idx)
+                                {
+                                    let cur_off = old_offsets.get(&key).copied().unwrap_or(Vec2::ZERO);
+                                    target_offsets
+                                        .insert(key, (old_slot.min + cur_off) - new_slot.min);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keep desktop overlay pinned to bottom, raise to Normal while Settings/Onboarding/Add modals are open,
+        // and show the Koko "K" icon in the Windows taskbar while Settings/modals are open.
+        let wants_modal_level = self.onboarding.is_some()
+            || self.settings_ui.open
+            || self.settings_ui.edit_modal.is_some()
+            || self.settings_ui.picker_modal.is_some()
+            || self.settings_ui.add_choice_open;
+        if wants_modal_level != self.modal_on_top {
+            self.modal_on_top = wants_modal_level;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if wants_modal_level {
+                egui::WindowLevel::Normal
+            } else {
+                egui::WindowLevel::AlwaysOnBottom
+            }));
+            set_taskbar_visible(wants_modal_level);
+            if !wants_modal_level {
+                trim_working_set();
+            }
+        }
+
+        if let Some(mut wizard) = self.onboarding.take() {
+            self.paint_background_layers(ctx, screen, 1.0);
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("koko_onboarding_dim"),
+            ))
+            .rect_filled(
+                screen,
+                Rounding::ZERO,
+                Color32::from_rgba_premultiplied(0, 0, 0, 125),
+            );
+            let dark_mode = self.settings_dark_mode();
+            let accent = self.effective_accent(dark_mode);
+            match wizard.show(ctx, &mut self.config, &self.paths, dark_mode, accent) {
+                OnboardingAction::Running => {
+                    self.onboarding = Some(wizard);
+                }
+                OnboardingAction::Completed {
+                    fetch_missing_covers_for_steam,
+                } => {
+                    self.first_paint_at = Some(Instant::now());
+                    self.startup_done = false;
+                    self.started_at = Instant::now();
+                    if fetch_missing_covers_for_steam && self.settings_ui.job_rx.is_none() {
+                        let missing: Vec<(usize, String, String)> = self
+                            .config
+                            .steam_games
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, g)| {
+                                g.icon.is_empty()
+                                    && g.path.to_ascii_lowercase().starts_with("steam://")
+                            })
+                            .map(|(i, g)| (i, g.name.clone(), g.path.clone()))
+                            .collect();
+                        if !missing.is_empty() {
+                            let covers_dir = self.paths.covers_dir.clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.settings_ui.job_rx = Some(rx);
+                            let ctx_bg = ctx.clone();
+                            thread::spawn(move || {
+                                let mut updated = Vec::new();
+                                let mut missed = 0;
+                                for (idx, name, path) in missing {
+                                    if let Some(cover) =
+                                        fetch_steam_cover(&name, &path, &covers_dir, true)
+                                    {
+                                        updated.push((idx, cover));
+                                    } else {
+                                        missed += 1;
+                                    }
+                                }
+                                let _ = tx.send(BackgroundJobResult::CoversUpdated { updated, missed });
+                                ctx_bg.request_repaint();
+                            });
+                        }
+                    }
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(33));
+            return;
+        }
+
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+
+        let mut any_tile_animating = false;
+        let vis_apps = self.visible_apps();
+        let vis_games = self.visible_games();
+
+        // Live neighbor-sliding targets while dragging + smooth post-drop glide to zero
+        for (section, items, slots, offsets_map) in [
+            (
+                FocusSection::Apps,
+                &vis_apps,
+                &self.prev_app_slots,
+                &mut self.app_visual_offsets,
+            ),
+            (
+                FocusSection::Games,
+                &vis_games,
+                &self.prev_game_slots,
+                &mut self.game_visual_offsets,
+            ),
+        ] {
+            let active_drag = self
+                .drag_state
+                .as_ref()
+                .filter(|d| d.section == section)
+                .map(|d| (d.src_idx, d.hover_target_idx.unwrap_or(d.src_idx)));
+
+            if let Some((src, dst)) = active_drag {
+                let ease = 1.0 - (-20.0 * dt).exp();
+                for (idx, item) in items.iter().enumerate() {
+                    if idx == src {
+                        continue;
+                    }
+                    let shifted_idx = if src < dst && idx > src && idx <= dst {
+                        idx - 1
+                    } else if src > dst && idx >= dst && idx < src {
+                        idx + 1
+                    } else {
+                        idx
+                    };
+                    let target = match (
+                        slots.iter().find(|(i, _)| *i == idx),
+                        slots.iter().find(|(i, _)| *i == shifted_idx),
+                    ) {
+                        (Some((_, orig_r)), Some((_, new_r))) => new_r.min - orig_r.min,
+                        _ => Vec2::ZERO,
+                    };
+                    let key = format!("{}|{}", item.name, item.path);
+                    let cur = offsets_map.entry(key).or_insert(Vec2::ZERO);
+                    let diff = target - *cur;
+                    if diff.length_sq() > 0.25 {
+                        *cur += diff * ease;
+                        any_tile_animating = true;
+                    } else {
+                        *cur = target;
+                    }
+                }
+            } else {
+                let ease = 1.0 - (-15.0 * dt).exp();
+                for offset in offsets_map.values_mut() {
+                    if offset.length_sq() > 0.25 {
+                        *offset += (Vec2::ZERO - *offset) * ease;
+                        any_tile_animating = true;
+                    } else {
+                        *offset = Vec2::ZERO;
+                    }
+                }
+                offsets_map.retain(|_, v| v.length_sq() > 0.1);
+            }
+        }
+        if any_tile_animating {
+            ctx.request_repaint();
+        }
+
+        let margin_x = 45.0_f32;
+        let top_y = 18.0_f32;
+
+        // Staggered startup entrance curves
+        let bg_alpha = self.startup_segment(0.0, 0.44).0;
+        let (top_alpha, top_dy) = self.startup_segment(0.04, 0.42);
+        let sep_alpha = self.startup_segment(0.16, 0.40).0;
+
+        // Live Wallpaper + Background brightness + smooth GPU gradient scrims
+        let clarity = (self.config.settings.ui_clarity as f32 / 100.0).clamp(0.0, 1.0);
+        self.paint_background_layers(ctx, screen, bg_alpha);
+
+        let overlay_accent = if self.config.settings.sync_accent_with_wallpaper {
+            adapt_accent_for_theme(self.current_accent_rgb, true)
+        } else {
+            adapt_accent_for_theme(self.config.settings.custom_accent_rgb, true)
+        };
+
+        // Music active/grace state (used both by Top Center Hub and Classic Music Card)
+        let is_playing_now = self.media.as_ref().is_some_and(|m| m.playing);
+        let in_music_preview =
+            self.settings_ui.open && self.settings_ui.tab == settings::SettingsTab::Music;
+        if is_playing_now {
+            self.music_has_been_active = true;
+            self.music_playing_since_stop = None;
+        } else if self.music_has_been_active && self.music_playing_since_stop.is_none() {
+            self.music_playing_since_stop = Some(Instant::now());
+        }
+        let in_grace = self.music_has_been_active
+            && self
+                .music_playing_since_stop
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(5500));
+
+        let top_y_eff = top_y + top_dy * 0.5;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
+            .show(ctx, |ui| {
+                // Top-left Greeting (& Weather when Top Center Hub is off)
+                let mut left_bottom = top_y_eff;
+                {
+                    let fg = ui.painter();
+                    if self.config.settings.show_greeting && top_alpha > 0.01 {
+                        let greet = format!("Hey {}, glad you're back!", self.config.settings.user_name);
+                        draw_shadowed_text(
+                            fg,
+                            Pos2::new(margin_x, top_y_eff),
+                            egui::Align2::LEFT_TOP,
+                            &greet,
+                            FontId::proportional(20.0),
+                            mul_alpha(premul_white(248), top_alpha),
+                        );
+                        left_bottom += 26.0;
+                    }
+                    if !self.config.settings.top_hub_enabled
+                        && self.config.settings.show_weather
+                        && top_alpha > 0.01
+                    {
+                        let wx_text = match &self.weather {
+                            Some(w) => w.format_line(
+                                &self.config.settings.weather_unit,
+                                self.config.settings.weather_show_city,
+                            ),
+                            None => "Right now it's 24°C · Partly Cloudy".to_string(),
+                        };
+                        draw_shadowed_text(
+                            fg,
+                            Pos2::new(margin_x, left_bottom),
+                            egui::Align2::LEFT_TOP,
+                            &wx_text,
+                            FontId::proportional(self.config.settings.weather_font_size as f32),
+                            mul_alpha(premul_white(230), top_alpha),
+                        );
+                        left_bottom += self.config.settings.weather_font_size as f32 + 12.0;
+                    }
+                }
+
+                if self.config.settings.top_hub_enabled {
+                    if top_alpha > 0.01 {
+                        self.paint_top_center_hub(
+                            ui,
+                            ctx,
+                            screen,
+                            margin_x,
+                            top_y_eff,
+                            top_alpha,
+                            clarity,
+                            overlay_accent,
+                            is_playing_now,
+                            in_grace,
+                            in_music_preview,
+                        );
+                    }
+                } else {
+                    // Classic top-left controller notice & top-right Settings + Music widget
+                    self.notice.paint(
+                        ctx,
+                        Pos2::new(margin_x, left_bottom),
+                        self.config.settings.controller_compact_idle,
+                        self.config.settings.controller_battery_enabled,
+                        self.config.settings.controller_usb_indicator,
+                        self.config.settings.surface_style,
+                        clarity,
+                        overlay_accent,
+                    );
+
+                    if top_alpha > 0.01 {
+                        let dots_rect = Rect::from_min_size(
+                            Pos2::new(screen.max.x - 54.0, top_y_eff),
+                            Vec2::new(34.0, 26.0),
+                        );
+                        let dots_resp = ui.allocate_rect(dots_rect, Sense::click());
+                        let hov = dots_resp.hovered();
+                        let (dots_bg, dots_stroke, dots_round) = match self.config.settings.surface_style {
+                            SurfaceStyle::Glass => {
+                                let dots_idle_a = ((0.05 + 0.38 * clarity) * 255.0).round() as u8;
+                                let bg = if hov {
+                                    premul_white(42)
+                                } else {
+                                    Color32::from_rgba_premultiplied(0, 0, 0, dots_idle_a)
+                                };
+                                let ba = if hov {
+                                    140
+                                } else {
+                                    ((0.12 + 0.24 * clarity) * 255.0).round() as u8
+                                };
+                                (bg, Stroke::new(1.0_f32, mul_alpha(premul_white(ba), top_alpha)), Rounding::same(8.0))
+                            }
+                            SurfaceStyle::SolidMatte => (
+                                if hov {
+                                    Color32::from_rgba_premultiplied(46, 49, 56, 240)
+                                } else {
+                                    Color32::from_rgba_premultiplied(26, 28, 33, 226)
+                                },
+                                Stroke::new(
+                                    1.0_f32,
+                                    mul_alpha(
+                                        if hov {
+                                            overlay_accent
+                                        } else {
+                                            Color32::from_rgba_premultiplied(64, 68, 76, 220)
+                                        },
+                                        top_alpha,
+                                    ),
+                                ),
+                                Rounding::same(7.0),
+                            ),
+                        };
+                        ui.painter().rect(
+                            dots_rect,
+                            dots_round,
+                            mul_alpha(dots_bg, top_alpha),
+                            dots_stroke,
+                        );
+
+                        let c = dots_rect.center();
+                        let dot_col = mul_alpha(premul_white(if hov { 255 } else { 220 }), top_alpha);
+                        let dot_r = 1.35_f32;
+                        ui.painter().circle_filled(Pos2::new(c.x - 5.5, c.y), dot_r, dot_col);
+                        ui.painter().circle_filled(Pos2::new(c.x, c.y), dot_r, dot_col);
+                        ui.painter().circle_filled(Pos2::new(c.x + 5.5, c.y), dot_r, dot_col);
+
+                        if dots_resp.clicked() {
+                            self.settings_ui.open = !self.settings_ui.open;
+                        }
+                    }
+
+                    let show_music_now = self.config.settings.show_music_player
+                        && (in_music_preview || is_playing_now || in_grace);
+                    let music_vis_t = ctx.animate_bool_with_time(
+                        egui::Id::new("music_card_vis"),
+                        show_music_now,
+                        0.35,
+                    );
+                    if music_vis_t > 0.01 && top_alpha > 0.01 {
+                        let mut card_pos = match self.config.settings.music_position {
+                            MusicPosition::TopRight => Pos2::new(screen.max.x - 384.0, top_y_eff + 34.0),
+                            MusicPosition::TopLeft => Pos2::new(margin_x, left_bottom + 46.0),
+                            MusicPosition::BesideApps => {
+                                Pos2::new(screen.max.x - 405.0, screen.max.y - 315.0)
+                            }
+                            MusicPosition::AboveApps => Pos2::new(margin_x, screen.max.y - 445.0),
+                        };
+                        card_pos.y += (1.0 - music_vis_t) * 12.0;
+                        self.draw_music_card(
+                            ui,
+                            ctx,
+                            card_pos,
+                            music_vis_t * top_alpha,
+                            clarity,
+                            overlay_accent,
+                        );
+                    }
+                }
+
+                // Bottom-anchored Applications + Games bars
+                let apps = vis_apps;
+                let games = vis_games;
+                let icon_card_side = f32::from(self.config.settings.app_icon_size) + 28.0;
+                let cover_w = f32::from(self.config.settings.game_cover_width);
+                let cover_h = cover_w * 0.5;
+                if self.drag_state.is_none()
+                    && self.last_autohide_check.elapsed() >= Duration::from_millis(2500)
+                {
+                    self.last_autohide_check = Instant::now();
+                    self.cached_autohide_taskbar = is_taskbar_autohide();
+                }
+                let mut bottom_pad = self.config.settings.taskbar_distance as f32;
+                if !self.config.settings.fill_autohide_taskbar && self.cached_autohide_taskbar {
+                    bottom_pad += 48.0;
+                }
+
+                let avail_w = (screen.width() - margin_x * 2.0).max(200.0);
+                let game_gap = 24.0_f32;
+                let cols_per_row =
+                    ((avail_w + game_gap) / (cover_w + game_gap)).floor().max(1.0) as usize;
+                self.last_cols_per_row = cols_per_row;
+                let rows_count = if self.config.settings.game_grid_rows == 1 || games.is_empty() {
+                    1
+                } else {
+                    let needed = (games.len() + cols_per_row - 1) / cols_per_row;
+                    if self.config.settings.game_grid_rows == 0 {
+                        needed.min(3).max(1)
+                    } else {
+                        needed.min(self.config.settings.game_grid_rows as usize).max(1)
+                    }
+                };
+
+                let row_step = cover_h + 36.0;
+                let games_block_h = rows_count as f32 * row_step;
+                let games_y = screen.max.y - bottom_pad - games_block_h - 6.0;
+                let apps_y = games_y - icon_card_side - 44.0;
+
+                if !self.config.settings.hide_applications {
+                    let app_strip_rect = Rect::from_min_size(
+                        Pos2::new(margin_x - 10.0, apps_y - 16.0),
+                        Vec2::new(avail_w + 20.0, icon_card_side + 56.0),
+                    );
+                    let slot_w = icon_card_side + 12.0;
+                    let apps_content_w = ((apps.len() + 1) as f32) * (slot_w + 18.0) + 20.0;
+                    let max_apps_scroll = (apps_content_w - app_strip_rect.width()).max(0.0);
+
+                    if !wants_modal_level
+                        && max_apps_scroll > 0.5
+                        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| app_strip_rect.contains(p))
+                    {
+                        let raw_d = ctx.input(|i| i.raw_scroll_delta);
+                        if raw_d.y.abs() > 0.01 || raw_d.x.abs() > 0.01 {
+                            self.pad_scroll_pending = false;
+                            self.apps_scroll_target = (self.apps_scroll_target
+                                - raw_d.y * 3.2
+                                - raw_d.x * 2.2)
+                                .clamp(0.0, max_apps_scroll);
+                            self.apps_scroll_animating = true;
+                        }
+                    }
+                    if max_apps_scroll > 0.5
+                        && self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Apps)
+                    {
+                        if let Some(ptr) =
+                            ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                        {
+                            let zone = 110.0_f32.min(app_strip_rect.width() * 0.25);
+                            if ptr.x < app_strip_rect.min.x + zone {
+                                let factor =
+                                    ((app_strip_rect.min.x + zone - ptr.x) / zone).clamp(0.0, 1.0);
+                                let vel = 1250.0 * factor.powf(0.85);
+                                self.apps_scroll_target =
+                                    (self.apps_scroll_target - vel * dt).clamp(0.0, max_apps_scroll);
+                                self.apps_scroll_animating = true;
+                                ctx.request_repaint();
+                            } else if ptr.x > app_strip_rect.max.x - zone {
+                                let factor =
+                                    ((ptr.x - (app_strip_rect.max.x - zone)) / zone).clamp(0.0, 1.0);
+                                let vel = 1250.0 * factor.powf(0.85);
+                                self.apps_scroll_target =
+                                    (self.apps_scroll_target + vel * dt).clamp(0.0, max_apps_scroll);
+                                self.apps_scroll_animating = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    if self.apps_scroll_animating {
+                        let diff = self.apps_scroll_target - self.apps_scroll_x;
+                        if diff.abs() < 0.5 {
+                            self.apps_scroll_x = self.apps_scroll_target;
+                            self.apps_scroll_animating = false;
+                        } else {
+                            let alpha = 1.0 - (-18.0 * dt).exp();
+                            self.apps_scroll_x += diff * alpha;
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(app_strip_rect));
+                    let mut app_sa = egui::ScrollArea::horizontal()
+                        .id_salt("apps_bar_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                    if self.apps_scroll_animating {
+                        app_sa = app_sa.horizontal_scroll_offset(self.apps_scroll_x);
+                    }
+                    let app_sa_out = app_sa.show(&mut strip_ui, |ui| {
+
+                        ui.vertical(|ui| {
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.spacing_mut().item_spacing.x = 18.0;
+
+                                for (idx, item) in apps.iter().enumerate() {
+                                    let focused = self.pad_focus == Some((FocusSection::Apps, idx));
+                                    let slot_h = icon_card_side + 26.0;
+                                    let (slot_rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(slot_w, slot_h),
+                                        Sense::click_and_drag(),
+                                    );
+                                    let base_rect = Rect::from_center_size(
+                                        Pos2::new(
+                                            slot_rect.center().x,
+                                            slot_rect.min.y + icon_card_side * 0.5,
+                                        ),
+                                        Vec2::splat(icon_card_side),
+                                    );
+                                    self.cur_app_slots.push((idx, base_rect));
+
+                                    let is_dragged_src = self.drag_state.as_ref().is_some_and(|d| {
+                                        d.section == FocusSection::Apps
+                                            && d.name == item.name
+                                            && d.path == item.path
+                                    });
+                                    let is_drop_target = self.drag_state.as_ref().is_some_and(|d| {
+                                        d.section == FocusSection::Apps
+                                            && d.hover_target_idx == Some(idx)
+                                            && d.src_idx != idx
+                                    });
+
+                                    let icon_entry = self.load_app_icon(ctx, item);
+
+                                    if resp.drag_started_by(egui::PointerButton::Primary)
+                                        && self.drag_state.is_none()
+                                    {
+                                        let grab_offset = ctx
+                                            .input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                                            .map(|p| p - base_rect.min)
+                                            .unwrap_or(base_rect.size() * 0.5);
+                                        self.drag_state = Some(DragReorderState {
+                                            section: FocusSection::Apps,
+                                            src_idx: idx,
+                                            name: item.name.clone(),
+                                            path: item.path.clone(),
+                                            icon: item.icon.clone(),
+                                            ghost_app: icon_entry.clone(),
+                                            grab_offset,
+                                            card_size: base_rect.size(),
+                                            hover_target_idx: Some(idx),
+                                        });
+                                        self.apps_scroll_animating = false;
+                                    }
+
+                                    let hov_t = ctx.animate_bool(
+                                        egui::Id::new(("app_hov", &item.path, &item.name)),
+                                        (focused || resp.hovered()) && self.drag_state.is_none(),
+                                    );
+                                    if focused && self.pad_scroll_pending {
+                                        self.pad_scroll_pending = false;
+                                        ui.scroll_to_rect(slot_rect, Some(egui::Align::Center));
+                                    }
+
+                                    let anim_offset = self
+                                        .app_visual_offsets
+                                        .get(&format!("{}|{}", item.name, item.path))
+                                        .copied()
+                                        .unwrap_or(Vec2::ZERO);
+
+                                    let (app_alpha, app_dy) =
+                                        self.startup_segment(0.12 + (idx.min(10) as f32) * 0.025, 0.38);
+                                    let grow = hov_t * (f32::from(self.config.settings.app_hover_zoom) * 0.5);
+                                    let card_rect = base_rect
+                                        .translate(anim_offset + Vec2::new(0.0, app_dy))
+                                        .expand(grow);
+                                    let round = (self.config.settings.icon_roundness as f32 / 100.0)
+                                        * (card_rect.width() * 0.5);
+
+                                    if app_alpha > 0.01 {
+                                        if is_dragged_src {
+                                            ui.painter().rect(
+                                                base_rect,
+                                                Rounding::same(round),
+                                                mul_alpha(
+                                                    Color32::from_rgba_premultiplied(16, 20, 28, 42),
+                                                    app_alpha,
+                                                ),
+                                                Stroke::new(
+                                                    1.2_f32,
+                                                    mul_alpha(premul_white(45), app_alpha),
+                                                ),
+                                            );
+                                        } else {
+                                            let glass_mode = self.config.settings.app_icon_glass_bg;
+                                            let (surface_bg, surface_border) = app_surface_card_style(
+                                                self.config.settings.surface_style,
+                                                clarity,
+                                                hov_t,
+                                            );
+                                            let card_bg = if glass_mode {
+                                                mul_alpha(surface_bg, app_alpha)
+                                            } else {
+                                                mul_alpha(
+                                                    icon_entry
+                                                        .as_ref()
+                                                        .map(|e| e.bg)
+                                                        .unwrap_or_else(|| {
+                                                            Color32::from_rgba_premultiplied(
+                                                                36, 40, 50, 215,
+                                                            )
+                                                        }),
+                                                    app_alpha,
+                                                )
+                                            };
+
+                                            // No constant white outline when unhovered (unless surface card hairline)
+                                            let border = if is_drop_target {
+                                                Stroke::new(2.6_f32, mul_alpha(overlay_accent, app_alpha))
+                                            } else if focused {
+                                                Stroke::new(2.4_f32, mul_alpha(overlay_accent, app_alpha))
+                                            } else if hov_t > 0.02 {
+                                                let hov_border_col = premul_white((hov_t * 240.0).round() as u8);
+                                                Stroke::new(2.0_f32, mul_alpha(hov_border_col, app_alpha))
+                                            } else if glass_mode {
+                                                Stroke::new(
+                                                    surface_border.width,
+                                                    mul_alpha(surface_border.color, app_alpha),
+                                                )
+                                            } else {
+                                                Stroke::NONE
+                                            };
+
+                                            ui.painter().rect(
+                                                card_rect,
+                                                Rounding::same(round),
+                                                card_bg,
+                                                border,
+                                            );
+
+                                            if let Some(entry) = icon_entry {
+                                                let pad = if glass_mode {
+                                                    card_rect.width()
+                                                        * if entry.full_bleed { 0.11 } else { 0.09 }
+                                                } else if entry.full_bleed {
+                                                    0.0
+                                                } else {
+                                                    card_rect.width() * 0.08
+                                                };
+                                                let inner = card_rect.shrink(pad);
+                                                let inner_round = if glass_mode {
+                                                    (round * 0.62).max(5.0)
+                                                } else if entry.full_bleed {
+                                                    round
+                                                } else {
+                                                    (round * 0.55).max(4.0)
+                                                };
+                                                egui::Image::new(egui::load::SizedTexture::new(
+                                                    entry.tex.id(),
+                                                    inner.size(),
+                                                ))
+                                                .rounding(Rounding::same(inner_round))
+                                                .tint(premul_white((app_alpha * 255.0).round() as u8))
+                                                .paint_at(ui, inner);
+                                            } else {
+                                                let ch = item
+                                                    .name
+                                                    .chars()
+                                                    .next()
+                                                    .unwrap_or('A')
+                                                    .to_uppercase()
+                                                    .to_string();
+                                                ui.painter().text(
+                                                    card_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    ch,
+                                                    FontId::proportional(20.0),
+                                                    mul_alpha(Color32::WHITE, app_alpha),
+                                                );
+                                            }
+                                        }
+
+                                        if !self.config.settings.hide_applications_label
+                                            && !is_dragged_src
+                                        {
+                                            draw_shadowed_text(
+                                                ui.painter(),
+                                                Pos2::new(
+                                                    base_rect.center().x + anim_offset.x,
+                                                    base_rect.max.y
+                                                        + anim_offset.y
+                                                        + app_dy
+                                                        + 7.0
+                                                        + grow * 0.4,
+                                                ),
+                                                egui::Align2::CENTER_TOP,
+                                                &item.name,
+                                                FontId::proportional(11.5),
+                                                mul_alpha(premul_white(245), app_alpha),
+                                            );
+                                        }
+                                    }
+
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Hide application").clicked() {
+                                            if let Some(real) = self
+                                                .config
+                                                .apps
+                                                .iter_mut()
+                                                .find(|a| a.name == item.name && a.path == item.path)
+                                            {
+                                                real.hidden = true;
+                                                let _ = self.config.save(&self.paths.config_file);
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    });
+
+                                    if resp.clicked() && self.drag_state.is_none() {
+                                        let _ = launch_target(&item.path);
+                                    }
+                                }
+
+                                // `+` tile
+                                let add_slot_h = icon_card_side + 26.0;
+                                let (add_slot, add_resp) = ui.allocate_exact_size(
+                                    Vec2::new(slot_w, add_slot_h),
+                                    Sense::click(),
+                                );
+                                let add_hov = ctx.animate_bool(
+                                    egui::Id::new("app_add_hover"),
+                                    add_resp.hovered(),
+                                );
+                                let (add_alpha, add_dy) = self.startup_segment(
+                                    0.12 + (apps.len().min(10) as f32) * 0.025,
+                                    0.38,
+                                );
+                                if add_alpha > 0.01 {
+                                    let add_rect = Rect::from_center_size(
+                                        Pos2::new(
+                                            add_slot.center().x,
+                                            add_slot.min.y + icon_card_side * 0.5 + add_dy,
+                                        ),
+                                        Vec2::splat(icon_card_side),
+                                    )
+                                    .expand(add_hov * 3.0);
+                                    let round = (self.config.settings.icon_roundness as f32 / 100.0)
+                                        * (add_rect.width() * 0.5);
+                                    ui.painter().rect(
+                                        add_rect,
+                                        Rounding::same(round),
+                                        mul_alpha(
+                                            Color32::from_rgba_premultiplied(
+                                                (14.0 + add_hov * 14.0) as u8,
+                                                (18.0 + add_hov * 16.0) as u8,
+                                                (24.0 + add_hov * 20.0) as u8,
+                                                (26.0 + 145.0 * clarity + add_hov * 55.0).min(235.0)
+                                                    as u8,
+                                            ),
+                                            add_alpha,
+                                        ),
+                                        Stroke::new(
+                                            1.1_f32,
+                                            mul_alpha(
+                                                premul_white(
+                                                    (36.0 + 35.0 * clarity + add_hov * 145.0)
+                                                        .min(235.0)
+                                                        as u8,
+                                                ),
+                                                add_alpha,
+                                            ),
+                                        ),
+                                    );
+                                    let c = add_rect.center();
+                                    let arm = 8.5_f32;
+                                    let plus_col = mul_alpha(Color32::WHITE, add_alpha);
+                                    ui.painter().line_segment(
+                                        [Pos2::new(c.x - arm, c.y), Pos2::new(c.x + arm, c.y)],
+                                        Stroke::new(2.0_f32, plus_col),
+                                    );
+                                    ui.painter().line_segment(
+                                        [Pos2::new(c.x, c.y - arm), Pos2::new(c.x, c.y + arm)],
+                                        Stroke::new(2.0_f32, plus_col),
+                                    );
+                                }
+                                if add_resp.clicked() {
+                                    self.settings_ui.add_choice_open = true;
+                                }
+                                ui.add_space(10.0);
+                            });
+                        });
+                    });
+                    if !self.apps_scroll_animating {
+                        self.apps_scroll_x = app_sa_out.state.offset.x;
+                        self.apps_scroll_target = app_sa_out.state.offset.x;
+                    }
+                }
+
+                if !self.config.settings.hide_separator
+                    && !self.config.settings.hide_applications
+                    && sep_alpha > 0.01
+                {
+                    let sep_y = games_y - 14.0;
+                    ui.painter().line_segment(
+                        [Pos2::new(margin_x, sep_y), Pos2::new(screen.max.x - margin_x, sep_y)],
+                        Stroke::new(1.0_f32, mul_alpha(premul_white(38), sep_alpha)),
+                    );
+                }
+
+                // Games bar (kinetic smooth mouse-wheel scroll, drag-to-reorder, last_played bump, hover zoom)
+                let zoom_pad =
+                    cover_w * (f32::from(self.config.settings.game_hover_zoom) / 200.0) + 12.0;
+                let games_area = Rect::from_min_size(
+                    Pos2::new(margin_x - 12.0, games_y - zoom_pad),
+                    Vec2::new(avail_w + 24.0, games_block_h + zoom_pad * 2.0),
+                );
+                let is_grid_mode = rows_count > 1;
+                if is_grid_mode != self.games_scroll_was_grid {
+                    self.games_scroll_was_grid = is_grid_mode;
+                    self.games_scroll_pos = 0.0;
+                    self.games_scroll_target = 0.0;
+                    self.games_scroll_animating = false;
+                }
+
+                let mut games_ui = ui.new_child(egui::UiBuilder::new().max_rect(games_area));
+
+                if !is_grid_mode {
+                    let games_content_w =
+                        (games.len() as f32) * (cover_w + game_gap) + 28.0 - game_gap.min(24.0);
+                    let max_scroll_x = (games_content_w - games_area.width()).max(0.0);
+
+                    if !wants_modal_level
+                        && max_scroll_x > 0.5
+                        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| games_area.contains(p))
+                    {
+                        let raw_d = ctx.input(|i| i.raw_scroll_delta);
+                        if raw_d.y.abs() > 0.01 || raw_d.x.abs() > 0.01 {
+                            self.pad_scroll_pending = false;
+                            self.games_scroll_target = (self.games_scroll_target
+                                - raw_d.y * 4.2
+                                - raw_d.x * 2.6)
+                                .clamp(0.0, max_scroll_x);
+                            self.games_scroll_animating = true;
+                        }
+                    }
+
+                    if max_scroll_x > 0.5
+                        && self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Games)
+                    {
+                        if let Some(ptr) =
+                            ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                        {
+                            let zone = 150.0_f32.min(games_area.width() * 0.25);
+                            if ptr.x < games_area.min.x + zone {
+                                let factor =
+                                    ((games_area.min.x + zone - ptr.x) / zone).clamp(0.0, 1.0);
+                                let vel = 1450.0 * factor.powf(0.85);
+                                self.games_scroll_target =
+                                    (self.games_scroll_target - vel * dt).clamp(0.0, max_scroll_x);
+                                self.games_scroll_animating = true;
+                                ctx.request_repaint();
+                            } else if ptr.x > games_area.max.x - zone {
+                                let factor =
+                                    ((ptr.x - (games_area.max.x - zone)) / zone).clamp(0.0, 1.0);
+                                let vel = 1450.0 * factor.powf(0.85);
+                                self.games_scroll_target =
+                                    (self.games_scroll_target + vel * dt).clamp(0.0, max_scroll_x);
+                                self.games_scroll_animating = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+
+                    if self.games_scroll_animating {
+                        let diff = self.games_scroll_target - self.games_scroll_pos;
+                        if diff.abs() < 0.5 {
+                            self.games_scroll_pos = self.games_scroll_target;
+                            self.games_scroll_animating = false;
+                        } else {
+                            let alpha = 1.0 - (-18.0 * dt).exp();
+                            self.games_scroll_pos += diff * alpha;
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    let mut sa = egui::ScrollArea::horizontal()
+                        .id_salt("games_bar_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                    if self.games_scroll_animating {
+                        sa = sa.horizontal_scroll_offset(self.games_scroll_pos);
+                    }
+                    let sa_out = sa.show(&mut games_ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(zoom_pad);
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.spacing_mut().item_spacing.x = game_gap;
+                                for (idx, game) in games.iter().enumerate() {
+                                    self.paint_game_tile(ui, ctx, games_area, idx, game, cover_w, cover_h);
+                                }
+                                ui.add_space(16.0);
+                            });
+                        });
+                    });
+                    if !self.games_scroll_animating {
+                        self.games_scroll_pos = sa_out.state.offset.x;
+                        self.games_scroll_target = sa_out.state.offset.x;
+                    }
+                } else {
+                    let total_rows = ((games.len() + cols_per_row - 1) / cols_per_row).max(1);
+                    let content_h = zoom_pad * 2.0 + (total_rows as f32) * (cover_h + 40.0);
+                    let max_scroll_y = (content_h - games_area.height()).max(0.0);
+
+                    if !wants_modal_level
+                        && max_scroll_y > 0.5
+                        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| games_area.contains(p))
+                    {
+                        let raw_y = ctx.input(|i| i.raw_scroll_delta.y);
+                        if raw_y.abs() > 0.01 {
+                            self.pad_scroll_pending = false;
+                            self.games_scroll_target =
+                                (self.games_scroll_target - raw_y * 3.4).clamp(0.0, max_scroll_y);
+                            self.games_scroll_animating = true;
+                        }
+                    }
+
+                    if max_scroll_y > 0.5
+                        && self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Games)
+                    {
+                        if let Some(ptr) =
+                            ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                        {
+                            let zone = 90.0_f32.min(games_area.height() * 0.25);
+                            if ptr.y < games_area.min.y + zone {
+                                let factor =
+                                    ((games_area.min.y + zone - ptr.y) / zone).clamp(0.0, 1.0);
+                                let vel = 950.0 * factor.powf(0.85);
+                                self.games_scroll_target =
+                                    (self.games_scroll_target - vel * dt).clamp(0.0, max_scroll_y);
+                                self.games_scroll_animating = true;
+                                ctx.request_repaint();
+                            } else if ptr.y > games_area.max.y - zone {
+                                let factor =
+                                    ((ptr.y - (games_area.max.y - zone)) / zone).clamp(0.0, 1.0);
+                                let vel = 950.0 * factor.powf(0.85);
+                                self.games_scroll_target =
+                                    (self.games_scroll_target + vel * dt).clamp(0.0, max_scroll_y);
+                                self.games_scroll_animating = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+
+                    if self.games_scroll_animating {
+                        let diff = self.games_scroll_target - self.games_scroll_pos;
+                        if diff.abs() < 0.5 {
+                            self.games_scroll_pos = self.games_scroll_target;
+                            self.games_scroll_animating = false;
+                        } else {
+                            let alpha = 1.0 - (-18.0 * dt).exp();
+                            self.games_scroll_pos += diff * alpha;
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    let mut sa = egui::ScrollArea::vertical()
+                        .id_salt("games_grid_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                    if self.games_scroll_animating {
+                        sa = sa.vertical_scroll_offset(self.games_scroll_pos);
+                    }
+                    let sa_out = sa.show(&mut games_ui, |ui| {
+                        ui.add_space(zoom_pad);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 14.0;
+                            for (row_idx, chunk) in games.chunks(cols_per_row).enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(12.0);
+                                    ui.spacing_mut().item_spacing.x = game_gap;
+                                    for (col_idx, game) in chunk.iter().enumerate() {
+                                        let idx = row_idx * cols_per_row + col_idx;
+                                        self.paint_game_tile(ui, ctx, games_area, idx, game, cover_w, cover_h);
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    if !self.games_scroll_animating {
+                        self.games_scroll_pos = sa_out.state.offset.y;
+                        self.games_scroll_target = sa_out.state.offset.y;
+                    }
+                }
+            });
+
+        // Paint crisp lifted ghost tile while dragging to reorder (1:1 cursor tracking + artwork)
+        if let Some(drag) = self.drag_state.clone() {
+            if let Some(pointer) = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+            {
+                let base_rect = Rect::from_min_size(pointer - drag.grab_offset, drag.card_size);
+                let float_rect = Rect::from_center_size(base_rect.center(), drag.card_size * 1.04);
+                let round = match drag.section {
+                    FocusSection::Apps => {
+                        (self.config.settings.icon_roundness as f32 / 100.0)
+                            * (float_rect.width() * 0.5)
+                    }
+                    FocusSection::Games => (self.config.settings.icon_roundness as f32 / 100.0) * 26.0,
+                };
+                egui::Area::new(egui::Id::new("koko_drag_ghost_layer"))
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .constrain(false)
+                    .fixed_pos(float_rect.min)
+                    .show(ctx, |ui| {
+                        ui.set_clip_rect(screen);
+                        let shadow_rect =
+                            Rect::from_center_size(float_rect.center() + Vec2::new(0.0, 8.0), float_rect.size());
+                        ui.painter().rect_filled(
+                            shadow_rect,
+                            Rounding::same(round),
+                            Color32::from_rgba_premultiplied(0, 0, 0, 95),
+                        );
+
+                        match drag.section {
+                            FocusSection::Games => {
+                                if let Some(t) = self.textures.get(&drag.icon).and_then(|e| e.clone()) {
+                                    egui::Image::new(egui::load::SizedTexture::new(
+                                        t.id(),
+                                        float_rect.size(),
+                                    ))
+                                    .uv(cover_crop_uv(t.size(), float_rect.size()))
+                                    .rounding(Rounding::same(round))
+                                    .paint_at(ui, float_rect);
+                                } else {
+                                    ui.painter().rect_filled(
+                                        float_rect,
+                                        Rounding::same(round),
+                                        Color32::from_rgba_premultiplied(28, 32, 42, 235),
+                                    );
+                                    ui.painter().text(
+                                        float_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        &drag.name,
+                                        FontId::proportional(13.0),
+                                        Color32::WHITE,
+                                    );
+                                }
+                            }
+                            FocusSection::Apps => {
+                                let glass_mode = self.config.settings.app_icon_glass_bg;
+                                let (surf_bg, _) = app_surface_card_style(
+                                    self.config.settings.surface_style,
+                                    clarity,
+                                    1.0,
+                                );
+                                let card_bg = if glass_mode {
+                                    surf_bg
+                                } else {
+                                    drag.ghost_app
+                                        .as_ref()
+                                        .map(|e| e.bg)
+                                        .unwrap_or_else(|| {
+                                            Color32::from_rgba_premultiplied(36, 40, 50, 235)
+                                        })
+                                };
+                                ui.painter().rect_filled(
+                                    float_rect,
+                                    Rounding::same(round),
+                                    card_bg,
+                                );
+                                if let Some(entry) = &drag.ghost_app {
+                                    let pad = if glass_mode {
+                                        float_rect.width()
+                                            * if entry.full_bleed { 0.11 } else { 0.09 }
+                                    } else if entry.full_bleed {
+                                        0.0
+                                    } else {
+                                        float_rect.width() * 0.08
+                                    };
+                                    let inner = float_rect.shrink(pad);
+                                    let inner_round = if glass_mode {
+                                        (round * 0.62).max(5.0)
+                                    } else if entry.full_bleed {
+                                        round
+                                    } else {
+                                        (round * 0.55).max(4.0)
+                                    };
+                                    egui::Image::new(egui::load::SizedTexture::new(
+                                        entry.tex.id(),
+                                        inner.size(),
+                                    ))
+                                    .rounding(Rounding::same(inner_round))
+                                    .paint_at(ui, inner);
+                                }
+                            }
+                        }
+
+                        ui.painter().rect_stroke(
+                            float_rect,
+                            Rounding::same(round),
+                            Stroke::new(2.5_f32, overlay_accent),
+                        );
+                    });
+            }
+        }
+
+        let dark_mode = self.settings_dark_mode();
+        let settings_accent = self.effective_accent(dark_mode);
+        let live_status = self.live_engine.status();
+        let job_was_active = self.settings_ui.job_rx.is_some();
+        let modal_was_open = self.settings_ui.edit_modal.is_some();
+        let settings_changed = self.settings_ui.show(
+            ctx,
+            &mut self.config,
+            &self.paths,
+            self.weather.as_ref(),
+            dark_mode,
+            self.windows_dark,
+            settings_accent,
+            &live_status,
+        );
+        if (job_was_active && self.settings_ui.job_rx.is_none())
+            || (modal_was_open && self.settings_ui.edit_modal.is_none())
+        {
+            self.textures.clear();
+            self.texture_last_used.clear();
+            self.texture_decoded_w.clear();
+            self.cover_pending.clear();
+        }
+        if settings_changed {
+            ctx.request_repaint();
+        }
+
+        let music_playing = self.media.as_ref().is_some_and(|m| m.playing)
+            && self.config.settings.show_music_player;
+        let music_grace_active = self.music_has_been_active
+            && self
+                .music_playing_since_stop
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(6200));
+        let repaint_ms = if self.sleeping {
+            1000
+        } else if self.drag_state.is_some()
+            || self.games_scroll_animating
+            || self.apps_scroll_animating
+            || !self.game_visual_offsets.is_empty()
+            || !self.app_visual_offsets.is_empty()
+            || !self.startup_done
+            || self.hub_music_hover_until.is_some()
+            || self.pad_preview_until.is_some()
+        {
+            16
+        } else if music_playing && self.config.settings.top_hub_enabled {
+            110
+        } else if music_grace_active {
+            160
+        } else if music_playing {
+            300
+        } else if self.config.settings.show_music_player {
+            1400
+        } else {
+            2000
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+    }
+}
+
+impl KokoApp {
+    fn paint_game_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        games_area: Rect,
+        idx: usize,
+        game: &TileItem,
+        cover_w: f32,
+        cover_h: f32,
+    ) {
+        let focused = self.pad_focus == Some((FocusSection::Games, idx));
+        let (slot_rect, resp) = ui.allocate_exact_size(
+            Vec2::new(cover_w, cover_h + 26.0),
+            Sense::click_and_drag(),
+        );
+        let base_rect = Rect::from_min_size(slot_rect.min, Vec2::new(cover_w, cover_h));
+        self.cur_game_slots.push((idx, base_rect));
+
+        if focused && self.pad_scroll_pending {
+            self.pad_scroll_pending = false;
+            ui.scroll_to_rect(slot_rect, Some(egui::Align::Center));
+        }
+
+        let is_dragged_src = self.drag_state.as_ref().is_some_and(|d| {
+            d.section == FocusSection::Games && d.name == game.name && d.path == game.path
+        });
+        let is_drop_target = self.drag_state.as_ref().is_some_and(|d| {
+            d.section == FocusSection::Games
+                && d.hover_target_idx == Some(idx)
+                && d.src_idx != idx
+        });
+
+        if resp.drag_started_by(egui::PointerButton::Primary) && self.drag_state.is_none() {
+            let grab_offset = ctx
+                .input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                .map(|p| p - base_rect.min)
+                .unwrap_or(base_rect.size() * 0.5);
+            self.drag_state = Some(DragReorderState {
+                section: FocusSection::Games,
+                src_idx: idx,
+                name: game.name.clone(),
+                path: game.path.clone(),
+                icon: game.icon.clone(),
+                ghost_app: None,
+                grab_offset,
+                card_size: base_rect.size(),
+                hover_target_idx: Some(idx),
+            });
+            self.games_scroll_animating = false;
+        }
+
+        let hov_t = ctx.animate_bool(
+            egui::Id::new(("game_hov", &game.path, &game.name)),
+            (focused || resp.hovered()) && self.drag_state.is_none(),
+        );
+        let zoom_ratio = f32::from(self.config.settings.game_hover_zoom) / 100.0;
+        let scale = 1.0 + hov_t * zoom_ratio;
+
+        let anim_offset = self
+            .game_visual_offsets
+            .get(&format!("{}|{}", game.name, game.path))
+            .copied()
+            .unwrap_or(Vec2::ZERO);
+
+        let (game_alpha, game_dy) = self.startup_segment(0.22 + (idx.min(8) as f32) * 0.042, 0.44);
+        let draw_rect = Rect::from_center_size(
+            base_rect.center() + anim_offset + Vec2::new(0.0, game_dy) - Vec2::new(0.0, hov_t * 3.0),
+            base_rect.size() * scale,
+        );
+        let round = (self.config.settings.icon_roundness as f32 / 100.0) * 26.0;
+        let near_view = games_area.expand(cover_w * 1.4).intersects(slot_rect) || focused;
+
+        if game_alpha > 0.01 {
+            if is_dragged_src {
+                ui.painter().rect(
+                    base_rect,
+                    Rounding::same(round),
+                    mul_alpha(Color32::from_rgba_premultiplied(16, 20, 28, 42), game_alpha),
+                    Stroke::new(1.5_f32, mul_alpha(premul_white(45), game_alpha)),
+                );
+            } else {
+                let tex = if near_view {
+                    let raw_px =
+                        (cover_w * (1.0 + zoom_ratio) * ctx.pixels_per_point().max(1.0)).round();
+                    let target_w = ((((raw_px.max(1.0) as u32) + 31) / 32) * 32).clamp(320, 1280);
+                    self.load_game_texture(&game.icon, target_w)
+                } else {
+                    self.textures.get(&game.icon).and_then(|e| e.clone())
+                };
+                let has_cover = tex.is_some();
+                if let Some(t) = tex {
+                    egui::Image::new(egui::load::SizedTexture::new(t.id(), draw_rect.size()))
+                        .uv(cover_crop_uv(t.size(), draw_rect.size()))
+                        .rounding(Rounding::same(round))
+                        .tint(premul_white((game_alpha * 255.0).round() as u8))
+                        .paint_at(ui, draw_rect);
+                } else {
+                    ui.painter().rect_filled(
+                        draw_rect,
+                        Rounding::same(round),
+                        mul_alpha(Color32::from_rgba_premultiplied(28, 32, 42, 220), game_alpha),
+                    );
+                    ui.painter().text(
+                        draw_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &game.name,
+                        FontId::proportional(14.0),
+                        mul_alpha(Color32::WHITE, game_alpha),
+                    );
+                }
+
+                // No ugly constant white border when unhovered on cover cards
+                let sync_accent = if self.config.settings.sync_accent_with_wallpaper {
+                    adapt_accent_for_theme(self.current_accent_rgb, true)
+                } else {
+                    Color32::from_rgb(96, 165, 250)
+                };
+                if is_drop_target || focused {
+                    ui.painter().rect_stroke(
+                        draw_rect,
+                        Rounding::same(round),
+                        Stroke::new(3.0_f32, mul_alpha(sync_accent, game_alpha)),
+                    );
+                } else if hov_t > 0.02 {
+                    ui.painter().rect_stroke(
+                        draw_rect,
+                        Rounding::same(round),
+                        Stroke::new(
+                            2.5_f32,
+                            mul_alpha(premul_white((hov_t * 255.0).round() as u8), game_alpha),
+                        ),
+                    );
+                } else if !has_cover {
+                    ui.painter().rect_stroke(
+                        draw_rect,
+                        Rounding::same(round),
+                        Stroke::new(1.0_f32, mul_alpha(premul_white(38), game_alpha)),
+                    );
+                }
+            }
+
+            if !is_dragged_src {
+                draw_shadowed_text(
+                    ui.painter(),
+                    Pos2::new(draw_rect.center().x, draw_rect.max.y + 7.0),
+                    egui::Align2::CENTER_TOP,
+                    &game.name,
+                    FontId::proportional(12.0),
+                    mul_alpha(premul_white(248), game_alpha),
+                );
+            }
+        }
+
+        resp.context_menu(|ui| {
+            if ui.button("Edit game (Name / Find cover)").clicked() {
+                if let Some(real_idx) = self
+                    .config
+                    .steam_games
+                    .iter()
+                    .position(|g| g.name == game.name && g.path == game.path)
+                {
+                    let item = self.config.steam_games[real_idx].clone();
+                    self.settings_ui.edit_modal =
+                        Some(EditTileModal::new_game(Some((real_idx, &item))));
+                }
+                ui.close_menu();
+            }
+            if ui.button("Hide").clicked() {
+                if let Some(real) = self
+                    .config
+                    .steam_games
+                    .iter_mut()
+                    .find(|g| g.name == game.name && g.path == game.path)
+                {
+                    real.hidden = true;
+                    let _ = self.config.save(&self.paths.config_file);
+                }
+                ui.close_menu();
+            }
+        });
+
+        if resp.clicked() && self.drag_state.is_none() {
+            let _ = launch_target(&game.path);
+            self.mark_game_launched(&game.name, &game.path);
+        }
+    }
+
+    fn startup_segment(&self, delay_s: f32, dur_s: f32) -> (f32, f32) {
+        if !self.config.settings.startup_animation_enabled || self.startup_done {
+            return (1.0, 0.0);
+        }
+        let elapsed = self
+            .first_paint_at
+            .map_or(0.0, |t| t.elapsed().as_secs_f32());
+        let raw = ((elapsed - delay_s) / dur_s.max(0.05)).clamp(0.0, 1.0);
+        let e = ease_out_cubic(raw);
+        (e, (1.0 - e) * 16.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_top_center_hub(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        screen: Rect,
+        margin_x: f32,
+        top_y: f32,
+        alpha: f32,
+        clarity: f32,
+        accent: Color32,
+        is_playing_now: bool,
+        in_grace: bool,
+        in_music_preview: bool,
+    ) {
+        let icon_d = 36.0_f32;
+        let gap = 10.0_f32;
+
+        let preview_active = self
+            .pad_preview_until
+            .is_some_and(|until| Instant::now() < until);
+        if !preview_active {
+            self.pad_preview_until = None;
+        }
+        let ctrl_wanted = self.config.settings.controller_enabled
+            && self.config.settings.controller_compact_idle
+            && (self.pad_connected || preview_active);
+        let ctrl_icon_vis = ctx.animate_bool_with_time(
+            egui::Id::new("hub_ctrl_icon_vis"),
+            ctrl_wanted,
+            0.24,
+        );
+        let show_ctrl_slot = ctrl_icon_vis > 0.02;
+        let show_wx = self.config.settings.show_weather;
+
+        let hover_sticky = self
+            .hub_music_hover_until
+            .is_some_and(|until| Instant::now() < until);
+        let music_wanted = self.config.settings.show_music_player
+            && (is_playing_now || in_grace || in_music_preview || hover_sticky);
+        let music_icon_vis = ctx.animate_bool_with_time(
+            egui::Id::new("hub_music_icon_vis"),
+            music_wanted,
+            0.24,
+        );
+        let show_music_slot = music_icon_vis > 0.02;
+
+        let (wx_short, wx_kind, wx_full) = match &self.weather {
+            Some(w) => (
+                w.short_temp(&self.config.settings.weather_unit),
+                w.icon_kind(),
+                w.format_line(
+                    &self.config.settings.weather_unit,
+                    self.config.settings.weather_show_city,
+                ),
+            ),
+            None => (
+                if self.config.settings.weather_unit.eq_ignore_ascii_case("F") {
+                    "75°F".to_string()
+                } else {
+                    "24°C".to_string()
+                },
+                WeatherIconKind::PartlyCloudy,
+                "Updating weather…".to_string(),
+            ),
+        };
+        let wx_font = FontId::proportional(13.0);
+        let wx_text_w = if show_wx {
+            ui.painter()
+                .layout_no_wrap(wx_short.clone(), wx_font.clone(), Color32::WHITE)
+                .size()
+                .x
+        } else {
+            0.0
+        };
+        let wx_w = if show_wx {
+            (32.0 + wx_text_w + 13.0).max(74.0)
+        } else {
+            0.0
+        };
+
+        let mut widths: Vec<(u8, f32)> = Vec::with_capacity(4);
+        if show_ctrl_slot {
+            widths.push((0, icon_d * ctrl_icon_vis));
+        }
+        if show_wx {
+            widths.push((1, wx_w));
+        }
+        if show_music_slot {
+            widths.push((2, icon_d * music_icon_vis));
+        }
+        widths.push((3, icon_d));
+
+        let total_w: f32 = widths.iter().map(|(_, w)| *w).sum::<f32>()
+            + (widths.len().saturating_sub(1) as f32) * gap;
+        let mut cur_x = screen.center().x - total_w * 0.5;
+        let mut music_center_x = screen.center().x;
+        let mut music_rect_opt: Option<Rect> = None;
+        let mut music_hovered_icon = false;
+
+        let idle_fill_a = ((0.22 + 0.36 * clarity) * 255.0).round() as u8;
+        let idle_border_a = ((0.12 + 0.16 * clarity) * 255.0).round() as u8;
+        let surface_style = self.config.settings.surface_style;
+        let ptr_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
+
+        for (kind, w) in widths {
+            let rect = Rect::from_min_size(Pos2::new(cur_x, top_y), Vec2::new(w.max(2.0), icon_d));
+            cur_x += w + gap;
+
+            match kind {
+                0 => {
+                    let resp = ui.allocate_rect(rect, Sense::hover());
+                    let hov_t = ctx.animate_bool_with_time(
+                        egui::Id::new("hub_ctrl_hov"),
+                        resp.hovered(),
+                        0.15,
+                    );
+                    let eff_a = alpha * ctrl_icon_vis;
+                    paint_hub_surface_capsule(
+                        ui.painter(),
+                        rect,
+                        surface_style,
+                        hov_t,
+                        false,
+                        accent,
+                        idle_fill_a,
+                        idle_border_a,
+                        eff_a,
+                    );
+                    if ctrl_icon_vis > 0.35 {
+                        let pad_tex = self.hub_icon_tex(ctx, "hub_gamepad_v2", HubIconShape::Gamepad);
+                        let icon_rect = Rect::from_center_size(
+                            rect.center(),
+                            Vec2::splat(20.5 * ctrl_icon_vis.clamp(0.5, 1.0)),
+                        );
+                        let glyph_col = mul_alpha(
+                            premul_white(if hov_t > 0.1 { 255 } else { 238 }),
+                            eff_a,
+                        );
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            pad_tex.id(),
+                            icon_rect.size(),
+                        ))
+                        .tint(glyph_col)
+                        .paint_at(ui, icon_rect);
+
+                        let (batt_lbl, dot_col) = self.hub_controller_status();
+                        let dot_pos = Pos2::new(rect.center().x + 8.5, rect.center().y + 7.5);
+                        ui.painter().circle_filled(
+                            dot_pos,
+                            3.6,
+                            mul_alpha(Color32::from_rgba_premultiplied(12, 15, 22, 230), eff_a),
+                        );
+                        ui.painter()
+                            .circle_filled(dot_pos, 2.3, mul_alpha(dot_col, eff_a));
+
+                        if hov_t > 0.04 {
+                            let tip = match batt_lbl {
+                                Some(lbl) if lbl == "USB" => "Controller · Wired USB".to_string(),
+                                Some(lbl) => format!("Battery: {lbl}"),
+                                None => "Controller connected".to_string(),
+                            };
+                            paint_hub_tooltip(
+                                ctx,
+                                Pos2::new(rect.center().x, rect.max.y + 8.0),
+                                &tip,
+                                surface_style,
+                                clarity,
+                                hov_t * eff_a,
+                            );
+                        }
+                    }
+                }
+                1 => {
+                    let resp = ui.allocate_rect(rect, Sense::click());
+                    let hov_t = ctx.animate_bool_with_time(
+                        egui::Id::new("hub_wx_hov"),
+                        resp.hovered(),
+                        0.15,
+                    );
+                    paint_hub_surface_capsule(
+                        ui.painter(),
+                        rect,
+                        surface_style,
+                        hov_t,
+                        false,
+                        accent,
+                        idle_fill_a,
+                        idle_border_a,
+                        alpha,
+                    );
+                    let wx_shape = HubIconShape::Weather(wx_kind);
+                    let wx_tex = self.hub_icon_tex(ctx, wx_shape.cache_key(), wx_shape);
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(rect.min.x + 19.0, rect.center().y),
+                        Vec2::splat(20.0),
+                    );
+                    egui::Image::new(egui::load::SizedTexture::new(
+                        wx_tex.id(),
+                        icon_rect.size(),
+                    ))
+                    .tint(premul_white((alpha * 255.0).round() as u8))
+                    .paint_at(ui, icon_rect);
+
+                    ui.painter().text(
+                        Pos2::new(rect.min.x + 32.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &wx_short,
+                        wx_font.clone(),
+                        mul_alpha(premul_white(if hov_t > 0.1 { 255 } else { 242 }), alpha),
+                    );
+                    if resp.clicked() {
+                        self.weather_rx = None;
+                        self.trigger_weather_fetch();
+                    }
+                    if hov_t > 0.04 {
+                        paint_hub_tooltip(
+                            ctx,
+                            Pos2::new(rect.center().x, rect.max.y + 8.0),
+                            &wx_full,
+                            surface_style,
+                            clarity,
+                            hov_t * alpha,
+                        );
+                    }
+                }
+                2 => {
+                    let resp = ui.allocate_rect(rect, Sense::click());
+                    let hov_t = ctx.animate_bool_with_time(
+                        egui::Id::new("hub_music_hov"),
+                        resp.hovered(),
+                        0.15,
+                    );
+                    let eff_a = alpha * music_icon_vis;
+                    paint_hub_surface_capsule(
+                        ui.painter(),
+                        rect,
+                        surface_style,
+                        hov_t,
+                        is_playing_now,
+                        accent,
+                        idle_fill_a,
+                        idle_border_a,
+                        eff_a,
+                    );
+                    if music_icon_vis > 0.35 {
+                        let icon_col = if is_playing_now {
+                            mul_alpha(
+                                Color32::from_rgba_premultiplied(
+                                    ((f32::from(accent.r()) * 0.35 + 255.0 * 0.65).round()) as u8,
+                                    ((f32::from(accent.g()) * 0.35 + 255.0 * 0.65).round()) as u8,
+                                    ((f32::from(accent.b()) * 0.35 + 255.0 * 0.65).round()) as u8,
+                                    255,
+                                ),
+                                eff_a,
+                            )
+                        } else {
+                            mul_alpha(premul_white(235), eff_a)
+                        };
+                        paint_music_glyph(
+                            ui.painter(),
+                            rect.center(),
+                            icon_col,
+                            is_playing_now,
+                            ctx.input(|i| i.time),
+                        );
+                    }
+                    if resp.clicked() {
+                        let dur = self.media.as_ref().map(|m| m.duration_secs).unwrap_or(180.0);
+                        let _ = self
+                            .media_cmd_tx
+                            .send(MediaWorkerCmd::Command(MediaCommand::TogglePlayPause, dur));
+                    }
+                    music_center_x = rect.center().x;
+                    music_rect_opt = Some(rect);
+                    music_hovered_icon = resp.hovered();
+                }
+                _ => {
+                    let resp = ui.allocate_rect(rect, Sense::click());
+                    let hov_t = ctx.animate_bool_with_time(
+                        egui::Id::new("hub_settings_hov"),
+                        resp.hovered() || self.settings_ui.open,
+                        0.15,
+                    );
+                    paint_hub_surface_capsule(
+                        ui.painter(),
+                        rect,
+                        surface_style,
+                        hov_t,
+                        self.settings_ui.open,
+                        accent,
+                        idle_fill_a,
+                        idle_border_a,
+                        alpha,
+                    );
+                    let gear_tex = self.hub_icon_tex(ctx, "hub_gear", HubIconShape::Gear);
+                    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(18.5));
+                    let gear_col = mul_alpha(
+                        premul_white(if hov_t > 0.1 { 255 } else { 234 }),
+                        alpha,
+                    );
+                    egui::Image::new(egui::load::SizedTexture::new(
+                        gear_tex.id(),
+                        icon_rect.size(),
+                    ))
+                    .tint(gear_col)
+                    .paint_at(ui, icon_rect);
+                    if resp.clicked() {
+                        self.settings_ui.open = !self.settings_ui.open;
+                    }
+                }
+            }
+        }
+
+        // Hover-expandable floating Music Player widget directly under the Top Center Hub
+        if let Some(m_rect) = music_rect_opt {
+            let card_x = (music_center_x - 180.0)
+                .clamp(margin_x, (screen.max.x - margin_x - 360.0).max(margin_x));
+            let card_y = top_y + icon_d + 10.0;
+            let card_rect = Rect::from_min_size(Pos2::new(card_x, card_y), Vec2::new(360.0, 128.0));
+            let bridge_rect = Rect::from_min_max(
+                Pos2::new(m_rect.min.x - 12.0, m_rect.max.y - 2.0),
+                Pos2::new(m_rect.max.x + 12.0, card_y + 8.0),
+            );
+            let now = Instant::now();
+            if self.hub_music_hover_until.is_some_and(|u| now >= u) {
+                self.hub_music_hover_until = None;
+            }
+            let over_popup = ptr_pos
+                .is_some_and(|p| card_rect.expand(8.0).contains(p) || bridge_rect.contains(p));
+            let active_hover =
+                music_hovered_icon || (over_popup && self.hub_music_hover_until.is_some());
+            if active_hover {
+                self.hub_music_hover_until = Some(now + Duration::from_millis(220));
+            }
+            let expand_wanted = in_music_preview || active_hover || self.hub_music_hover_until.is_some();
+            let expand_t = ctx.animate_bool_with_time(
+                egui::Id::new("hub_music_expand"),
+                expand_wanted,
+                0.20,
+            );
+            if expand_t > 0.01 && music_icon_vis > 0.05 {
+                let popup_pos = Pos2::new(card_x, card_y + (1.0 - expand_t) * 8.0);
+                let eff = expand_t * alpha * music_icon_vis;
+                let popup_order = if self.settings_ui.open {
+                    egui::Order::Middle
+                } else {
+                    egui::Order::Foreground
+                };
+                egui::Area::new(egui::Id::new("koko_hub_music_popup"))
+                    .order(popup_order)
+                    .fixed_pos(popup_pos)
+                    .show(ctx, |popup_ui| {
+                        self.draw_music_card(
+                            popup_ui,
+                            ctx,
+                            popup_pos,
+                            eff,
+                            clarity.max(0.55),
+                            accent,
+                        );
+                    });
+            }
+        } else {
+            self.hub_music_hover_until = None;
+        }
+    }
+
+    fn hub_icon_tex(
+        &mut self,
+        ctx: &egui::Context,
+        key: &'static str,
+        shape: HubIconShape,
+    ) -> TextureHandle {
+        if let Some(tex) = self.hub_icon_cache.get(key) {
+            return tex.clone();
+        }
+        let img = render_hub_icon_sdf(shape);
+        let tex = ctx.load_texture(key, img, TextureOptions::LINEAR);
+        self.hub_icon_cache.insert(key, tex.clone());
+        tex
+    }
+
+    fn hub_controller_status(&self) -> (Option<String>, Color32) {
+        if let Some(lbl) = self.notice.effective_battery_label(
+            self.config.settings.controller_battery_enabled,
+            self.config.settings.controller_usb_indicator,
+        ) {
+            return (Some(lbl.0), lbl.1);
+        }
+        if let Some(batt) = &self.pad_battery {
+            if batt.wired {
+                let label = if self.config.settings.controller_usb_indicator {
+                    Some("USB".to_string())
+                } else {
+                    None
+                };
+                return (label, Color32::from_rgb(125, 211, 252));
+            }
+            if let Some(pct) = batt.percent {
+                let col = if pct <= 15 {
+                    Color32::from_rgb(248, 113, 113)
+                } else if pct <= 35 {
+                    Color32::from_rgb(251, 191, 36)
+                } else {
+                    Color32::from_rgb(74, 222, 128)
+                };
+                let label = if self.config.settings.controller_battery_enabled {
+                    Some(format!("{pct}%"))
+                } else {
+                    None
+                };
+                return (label, col);
+            }
+        }
+        (None, Color32::from_rgb(74, 222, 128))
+    }
+
+    fn paint_background_layers(&self, ctx: &egui::Context, screen: Rect, bg_alpha: f32) {
+        let a = bg_alpha.clamp(0.0, 1.0);
+        if a <= 0.01 {
+            return;
+        }
+        let clarity = (self.config.settings.ui_clarity as f32 / 100.0).clamp(0.0, 1.0);
+        let live_visible = self.config.settings.live_wallpaper_enabled && self.live_tex.is_some();
+        if !live_visible && clarity <= 0.01 && self.config.settings.bg_brightness == 0 {
+            return;
+        }
+        let bg_painter = ctx.layer_painter(egui::LayerId::background());
+        if let Some(tex) = &self.live_tex {
+            if self.config.settings.live_wallpaper_enabled {
+                paint_live_wallpaper(
+                    &bg_painter,
+                    screen,
+                    tex,
+                    self.live_video_size,
+                    self.config.settings.live_wallpaper_fit,
+                    a,
+                );
+            }
+        }
+        if self.config.settings.bg_brightness != 0 {
+            let b = self.config.settings.bg_brightness;
+            let alpha = ((b.abs() as f32) * 2.55 * a).min(230.0).round() as u8;
+            let fill = if b > 0 {
+                premul_white(alpha)
+            } else {
+                Color32::from_rgba_premultiplied(0, 0, 0, alpha)
+            };
+            bg_painter.rect_filled(screen, Rounding::ZERO, fill);
+        }
+        if clarity > 0.01 {
+            let top_max = (125.0 * clarity.powf(0.9) * a).round() as u8;
+            let top_mid = (54.0 * clarity.powf(0.9) * a).round() as u8;
+            paint_vertical_scrim(
+                &bg_painter,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(screen.max.x, 150.0)),
+                &[(0.0, top_max), (0.52, top_mid), (1.0, 0)],
+            );
+
+            let bottom_h = 360.0_f32;
+            let base_y = (screen.max.y - bottom_h).max(0.0);
+            let bot_max = (190.0 * clarity.powf(0.85) * a).round() as u8;
+            let bot_mid = (108.0 * clarity.powf(0.85) * a).round() as u8;
+            let bot_low = (36.0 * clarity.powf(0.85) * a).round() as u8;
+            paint_vertical_scrim(
+                &bg_painter,
+                Rect::from_min_max(Pos2::new(0.0, base_y), Pos2::new(screen.max.x, screen.max.y)),
+                &[(0.0, 0), (0.35, bot_low), (0.70, bot_mid), (1.0, bot_max)],
+            );
+        }
+    }
+
+    fn draw_music_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pos: Pos2,
+        vis_t: f32,
+        clarity: f32,
+        accent: Color32,
+    ) {
+        let card = Rect::from_min_size(pos, Vec2::new(360.0, 128.0));
+        let has_media = self.media.is_some();
+        let playing = self.media.as_ref().is_some_and(|m| m.playing);
+        let title = self
+            .media
+            .as_ref()
+            .map(|m| m.title.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Preview — Music Player".to_string());
+        let dur = self.media.as_ref().map(|m| m.duration_secs).unwrap_or(180.0);
+        let base_pos = self.media.as_ref().map(|m| m.position_secs).unwrap_or(104.0);
+        let pos_s = if playing && has_media {
+            let live = base_pos + self.media_synced_at.elapsed().as_secs_f64();
+            if dur > 0.0 {
+                live.clamp(0.0, dur)
+            } else {
+                live.max(0.0)
+            }
+        } else {
+            base_pos
+        };
+        let ratio = if dur > 0.0 { (pos_s / dur) as f32 } else { 0.58 };
+        let left_s = (dur - pos_s).max(0.0) as u32;
+        let time_str = if dur > 0.0 {
+            format!("-{}:{:02}", left_s / 60, left_s % 60)
+        } else {
+            "--:--".to_string()
+        };
+
+        let bar_y = card.min.y + 68.0;
+        let bar_left = card.min.x + 14.0;
+        let bar_right = card.max.x - 14.0;
+        let head = bar_left + (bar_right - bar_left) * ratio.clamp(0.0, 1.0);
+        let op = vis_t.clamp(0.0, 1.0);
+        let scale_a = |a: f32| -> u8 { (a * op).round().clamp(0.0, 255.0) as u8 };
+
+        let surface_style = self.config.settings.surface_style;
+        {
+            let p = ui.painter();
+            let (card_fill, card_border, card_round) = match surface_style {
+                SurfaceStyle::Glass => (
+                    Color32::from_rgba_premultiplied(
+                        scale_a(10.0 * clarity),
+                        scale_a(12.0 * clarity),
+                        scale_a(18.0 * clarity),
+                        scale_a(18.0 + 195.0 * clarity.powf(0.85)),
+                    ),
+                    premul_white(scale_a(32.0 + 48.0 * clarity)),
+                    Rounding::same(12.0),
+                ),
+                SurfaceStyle::SolidMatte => (
+                    Color32::from_rgba_premultiplied(
+                        scale_a(26.0),
+                        scale_a(28.0),
+                        scale_a(33.0),
+                        scale_a(236.0),
+                    ),
+                    Color32::from_rgba_premultiplied(
+                        scale_a(62.0),
+                        scale_a(66.0),
+                        scale_a(74.0),
+                        scale_a(225.0),
+                    ),
+                    Rounding::same(8.0),
+                ),
+            };
+            p.rect(card, card_round, card_fill, Stroke::new(1.0_f32, card_border));
+            if surface_style == SurfaceStyle::SolidMatte {
+                let top_bar = Rect::from_min_size(
+                    Pos2::new(card.min.x + 12.0, card.min.y + 2.0),
+                    Vec2::new(42.0, 2.5),
+                );
+                p.rect_filled(top_bar, Rounding::same(1.25), mul_alpha(accent, op));
+            }
+            p.text(
+                Pos2::new(bar_left, card.min.y + 12.0),
+                egui::Align2::LEFT_TOP,
+                if playing { "Now playing..." } else { "Paused" },
+                FontId::proportional(12.5),
+                premul_white(scale_a(205.0)),
+            );
+
+            let title_font = FontId::proportional(12.0);
+            let time_col = premul_white(scale_a(230.0));
+            let time_galley = p.layout_no_wrap(time_str.clone(), title_font.clone(), time_col);
+            let time_w = time_galley.size().x;
+            let max_title_w = (bar_right - bar_left - time_w - 16.0).max(40.0);
+            let elided_title = elide_text_to_width(p, &title, &title_font, max_title_w);
+
+            let title_clip = Rect::from_min_max(
+                Pos2::new(bar_left, card.min.y + 28.0),
+                Pos2::new((bar_right - time_w - 10.0).max(bar_left + 20.0), card.min.y + 52.0),
+            );
+            p.with_clip_rect(title_clip).text(
+                Pos2::new(bar_left, card.min.y + 32.0),
+                egui::Align2::LEFT_TOP,
+                elided_title,
+                title_font.clone(),
+                premul_white(scale_a(250.0)),
+            );
+            p.text(
+                Pos2::new(bar_right, card.min.y + 32.0),
+                egui::Align2::RIGHT_TOP,
+                time_str,
+                title_font,
+                time_col,
+            );
+            p.line_segment(
+                [Pos2::new(bar_left, bar_y), Pos2::new(bar_right, bar_y)],
+                Stroke::new(2.0_f32, premul_white(scale_a(55.0))),
+            );
+            let fill_col = match surface_style {
+                SurfaceStyle::SolidMatte => {
+                    let a = scale_a(255.0);
+                    let s = f32::from(a) / 255.0;
+                    Color32::from_rgba_premultiplied(
+                        (f32::from(accent.r()) * s).round() as u8,
+                        (f32::from(accent.g()) * s).round() as u8,
+                        (f32::from(accent.b()) * s).round() as u8,
+                        a,
+                    )
+                }
+                SurfaceStyle::Glass => {
+                    if self.config.settings.sync_accent_with_wallpaper {
+                        let a = scale_a(255.0);
+                        let s = f32::from(a) / 255.0;
+                        let r = ((f32::from(accent.r()) * 0.55 + 255.0 * 0.45) * s).round() as u8;
+                        let g = ((f32::from(accent.g()) * 0.55 + 255.0 * 0.45) * s).round() as u8;
+                        let b = ((f32::from(accent.b()) * 0.55 + 255.0 * 0.45) * s).round() as u8;
+                        Color32::from_rgba_premultiplied(r, g, b, a)
+                    } else {
+                        premul_white(scale_a(255.0))
+                    }
+                }
+            };
+            p.line_segment(
+                [Pos2::new(bar_left, bar_y), Pos2::new(head, bar_y)],
+                Stroke::new(2.6_f32, fill_col),
+            );
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(head, bar_y), Vec2::new(4.0, 13.0)),
+                Rounding::same(2.0),
+                fill_col,
+            );
+        }
+
+        let bar_hit =
+            Rect::from_min_max(Pos2::new(bar_left, bar_y - 10.0), Pos2::new(bar_right, bar_y + 10.0));
+        let bar_resp = ui.allocate_rect(bar_hit, Sense::click_and_drag());
+        if (bar_resp.clicked() || bar_resp.dragged()) && op > 0.5 && dur > 0.0 {
+            if let Some(pointer) = bar_resp.interact_pointer_pos() {
+                let r = ((pointer.x - bar_left) / (bar_right - bar_left)).clamp(0.0, 1.0) as f64;
+                if let Some(m) = &mut self.media {
+                    m.position_secs = r * dur;
+                    self.media_synced_at = Instant::now();
+                }
+                if bar_resp.clicked() || bar_resp.drag_stopped() {
+                    let _ = self
+                        .media_cmd_tx
+                        .send(MediaWorkerCmd::Command(MediaCommand::SeekRatio(r), dur));
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        let cy = card.min.y + 101.0;
+        let cx = card.center().x;
+        let fg_col = premul_white(scale_a(255.0));
+        let mut clicked_cmd: Option<MediaCommand> = None;
+
+        for (dx, cmd, kind) in [
+            (-36.0_f32, MediaCommand::Previous, 0u8),
+            (0.0_f32, MediaCommand::TogglePlayPause, if playing { 1 } else { 2 }),
+            (36.0_f32, MediaCommand::Next, 3),
+        ] {
+            let r = Rect::from_center_size(Pos2::new(cx + dx, cy), Vec2::splat(30.0));
+            let resp = ui.allocate_rect(r, Sense::click());
+            let pressing = resp.is_pointer_button_down_on();
+            if resp.hovered() || pressing {
+                ui.painter().circle_filled(
+                    r.center(),
+                    14.5,
+                    Color32::from_rgba_premultiplied(
+                        scale_a(if pressing { 82.0 } else { 54.0 }),
+                        scale_a(if pressing { 90.0 } else { 60.0 }),
+                        scale_a(if pressing { 108.0 } else { 74.0 }),
+                        scale_a(if pressing { 185.0 } else { 135.0 }),
+                    ),
+                );
+            }
+            let c = r.center();
+            let s = if pressing { 0.88_f32 } else { 1.0_f32 };
+            let p = ui.painter();
+            match kind {
+                0 => {
+                    p.line_segment(
+                        [Pos2::new(c.x - 5.0 * s, c.y - 5.0 * s), Pos2::new(c.x - 5.0 * s, c.y + 5.0 * s)],
+                        Stroke::new(1.8_f32, fg_col),
+                    );
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(c.x + 5.0 * s, c.y - 5.0 * s),
+                            Pos2::new(c.x - 3.0 * s, c.y),
+                            Pos2::new(c.x + 5.0 * s, c.y + 5.0 * s),
+                        ],
+                        fg_col,
+                        Stroke::NONE,
+                    ));
+                }
+                1 => {
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(c.x - 4.5 * s, c.y - 5.5 * s),
+                            Pos2::new(c.x - 1.5 * s, c.y + 5.5 * s),
+                        ),
+                        Rounding::same(1.0),
+                        fg_col,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(c.x + 1.5 * s, c.y - 5.5 * s),
+                            Pos2::new(c.x + 4.5 * s, c.y + 5.5 * s),
+                        ),
+                        Rounding::same(1.0),
+                        fg_col,
+                    );
+                }
+                2 => {
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(c.x - 4.0 * s, c.y - 6.0 * s),
+                            Pos2::new(c.x + 6.0 * s, c.y),
+                            Pos2::new(c.x - 4.0 * s, c.y + 6.0 * s),
+                        ],
+                        fg_col,
+                        Stroke::NONE,
+                    ));
+                }
+                _ => {
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(c.x - 5.0 * s, c.y - 5.0 * s),
+                            Pos2::new(c.x + 3.0 * s, c.y),
+                            Pos2::new(c.x - 5.0 * s, c.y + 5.0 * s),
+                        ],
+                        fg_col,
+                        Stroke::NONE,
+                    ));
+                    p.line_segment(
+                        [Pos2::new(c.x + 5.0 * s, c.y - 5.0 * s), Pos2::new(c.x + 5.0 * s, c.y + 5.0 * s)],
+                        Stroke::new(1.8_f32, fg_col),
+                    );
+                }
+            }
+            if resp.clicked() && op > 0.5 {
+                clicked_cmd = Some(cmd);
+            }
+        }
+
+        if let Some(cmd) = clicked_cmd {
+            match cmd {
+                MediaCommand::TogglePlayPause => {
+                    if let Some(m) = &mut self.media {
+                        m.position_secs = pos_s;
+                        m.playing = !m.playing;
+                        self.media_synced_at = Instant::now();
+                        if m.playing {
+                            self.music_has_been_active = true;
+                            self.music_playing_since_stop = None;
+                        } else {
+                            self.music_playing_since_stop = Some(Instant::now());
+                        }
+                    }
+                }
+                MediaCommand::Next | MediaCommand::Previous => {
+                    if let Some(m) = &mut self.media {
+                        m.position_secs = 0.0;
+                        self.media_synced_at = Instant::now();
+                    }
+                }
+                MediaCommand::SeekRatio(_) => {}
+            }
+            let _ = self.media_cmd_tx.send(MediaWorkerCmd::Command(cmd, dur));
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn spawn_media_watcher(
+    ctx: egui::Context,
+    enabled: Arc<AtomicBool>,
+    sleeping: Arc<AtomicBool>,
+) -> (Sender<MediaWorkerCmd>, Receiver<Option<MediaInfo>>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<MediaWorkerCmd>();
+    let (snap_tx, snap_rx) = mpsc::channel::<Option<MediaInfo>>();
+    thread::spawn(move || {
+        let mut last_playing = false;
+        loop {
+            let active = enabled.load(Ordering::Relaxed) && !sleeping.load(Ordering::Relaxed);
+            let wait = if !active {
+                Duration::from_millis(650)
+            } else if last_playing {
+                Duration::from_millis(850)
+            } else {
+                Duration::from_millis(1400)
+            };
+            match cmd_rx.recv_timeout(wait) {
+                Ok(MediaWorkerCmd::Command(cmd, dur)) => {
+                    send_media_command(cmd, dur);
+                    thread::sleep(Duration::from_millis(220));
+                    if enabled.load(Ordering::Relaxed) && !sleeping.load(Ordering::Relaxed) {
+                        let next = read_system_media();
+                        last_playing = next.as_ref().is_some_and(|m| m.playing);
+                        let _ = snap_tx.send(next);
+                        ctx.request_repaint();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if enabled.load(Ordering::Relaxed) && !sleeping.load(Ordering::Relaxed) {
+                        let next = read_system_media();
+                        last_playing = next.as_ref().is_some_and(|m| m.playing);
+                        let _ = snap_tx.send(next);
+                        ctx.request_repaint();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    (cmd_tx, snap_rx)
+}
+
+fn spawn_sleep_watcher(ctx: egui::Context, sleeping: Arc<AtomicBool>) -> Thread {
+    let join = thread::spawn(move || loop {
+        if !sleeping.load(Ordering::Relaxed) {
+            thread::park_timeout(Duration::from_millis(600));
+            continue;
+        }
+        if !is_fullscreen_busy() {
+            ctx.request_repaint();
+            thread::sleep(Duration::from_millis(90));
+        } else {
+            thread::sleep(Duration::from_millis(55));
+        }
+    });
+    join.thread().clone()
+}
+
+pub(crate) fn cover_crop_uv(tex_size: [usize; 2], rect_size: Vec2) -> Rect {
+    let tw = tex_size[0] as f32;
+    let th = tex_size[1] as f32;
+    if tw <= 1.0 || th <= 1.0 || rect_size.x <= 1.0 || rect_size.y <= 1.0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let tex_aspect = tw / th;
+    let rect_aspect = rect_size.x / rect_size.y;
+    if (tex_aspect - rect_aspect).abs() < 0.01 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    if tex_aspect > rect_aspect {
+        let keep_u = (rect_aspect / tex_aspect).clamp(0.1, 1.0);
+        let pad = (1.0 - keep_u) * 0.5;
+        Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+    } else {
+        let keep_v = (tex_aspect / rect_aspect).clamp(0.1, 1.0);
+        let pad = (1.0 - keep_v) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, 1.0 - pad))
+    }
+}
+
+fn spawn_cover_loader(
+    ctx: egui::Context,
+) -> (
+    Sender<(String, u32)>,
+    Receiver<(String, u32, Option<ColorImage>)>,
+) {
+    let (req_tx, req_rx) = mpsc::channel::<(String, u32)>();
+    let (res_tx, res_rx) = mpsc::channel::<(String, u32, Option<ColorImage>)>();
+    thread::spawn(move || {
+        while let Ok((path, req_w)) = req_rx.recv() {
+            let target_w = req_w.max(320);
+            let target_h = (target_w / 2).max(160);
+            let img_opt = image::open(&path).ok().map(|img| {
+                let sw = img.width().max(1) as f32;
+                let sh = img.height().max(1) as f32;
+                let scale = (target_w as f32 / sw).max(target_h as f32 / sh);
+                let resized = if scale < 0.96 {
+                    let nw = ((sw * scale).round() as u32).max(target_w);
+                    let nh = ((sh * scale).round() as u32).max(target_h);
+                    img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3)
+                } else {
+                    img
+                };
+                let rgba = resized.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+            });
+            if res_tx.send((path, req_w, img_opt)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    (req_tx, res_rx)
+}
+
+fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<PadSnapshot> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut pad = XboxPad::default();
+        let mut was_connected = false;
+        let mut prev_buttons = 0u16;
+        let mut last_batt: Option<BatteryStatus> = None;
+        let mut last_batt_poll = Instant::now() - Duration::from_secs(10);
+
+        loop {
+            if !enabled.load(Ordering::Relaxed) {
+                if was_connected {
+                    pad = XboxPad::default();
+                    was_connected = false;
+                    prev_buttons = 0;
+                    last_batt = None;
+                    let _ = tx.send(PadSnapshot {
+                        connected: false,
+                        buttons: 0,
+                        battery: None,
+                    });
+                    ctx.request_repaint();
+                }
+                thread::sleep(Duration::from_millis(450));
+                continue;
+            }
+
+            match pad.read() {
+                None => {
+                    if was_connected {
+                        was_connected = false;
+                        prev_buttons = 0;
+                        last_batt = None;
+                        let _ = tx.send(PadSnapshot {
+                            connected: false,
+                            buttons: 0,
+                            battery: None,
+                        });
+                        ctx.request_repaint();
+                    }
+                    thread::sleep(Duration::from_millis(850));
+                }
+                Some(buttons) => {
+                    let mut notify_ui = false;
+                    if !was_connected {
+                        was_connected = true;
+                        prev_buttons = buttons;
+                        last_batt = pad.battery_info();
+                        last_batt_poll = Instant::now();
+                        notify_ui = true;
+                    } else {
+                        let refresh_ms = if pad.battery_scan_settled() { 6000 } else { 350 };
+                        if last_batt_poll.elapsed() >= Duration::from_millis(refresh_ms) {
+                            last_batt_poll = Instant::now();
+                            let next_batt = pad.battery_info();
+                            if next_batt != last_batt {
+                                last_batt = next_batt;
+                                notify_ui = true;
+                            }
+                        }
+                        if buttons != prev_buttons || buttons != 0 {
+                            prev_buttons = buttons;
+                            notify_ui = true;
+                        }
+                    }
+                    if notify_ui {
+                        let _ = tx.send(PadSnapshot {
+                            connected: true,
+                            buttons,
+                            battery: last_batt.clone(),
+                        });
+                        ctx.request_repaint();
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn premul_white(alpha: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
+}
+
+fn mul_alpha(col: Color32, factor: f32) -> Color32 {
+    let f = factor.clamp(0.0, 1.0);
+    if f >= 0.999 {
+        return col;
+    }
+    Color32::from_rgba_premultiplied(
+        (f32::from(col.r()) * f).round() as u8,
+        (f32::from(col.g()) * f).round() as u8,
+        (f32::from(col.b()) * f).round() as u8,
+        (f32::from(col.a()) * f).round() as u8,
+    )
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn app_surface_card_style(style: SurfaceStyle, clarity: f32, hov_t: f32) -> (Color32, Stroke) {
+    match style {
+        SurfaceStyle::Glass => (
+            Color32::from_rgba_premultiplied(
+                (14.0 + hov_t * 16.0) as u8,
+                (18.0 + hov_t * 18.0) as u8,
+                (26.0 + hov_t * 22.0) as u8,
+                (28.0 + 132.0 * clarity + hov_t * 48.0).min(220.0) as u8,
+            ),
+            Stroke::new(1.0_f32, premul_white((28.0 + 28.0 * clarity).round() as u8)),
+        ),
+        SurfaceStyle::SolidMatte => (
+            Color32::from_rgba_premultiplied(
+                (27.0 + hov_t * 12.0) as u8,
+                (29.0 + hov_t * 12.0) as u8,
+                (34.0 + hov_t * 14.0) as u8,
+                (210.0 + hov_t * 26.0).min(238.0) as u8,
+            ),
+            Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(64, 68, 76, 210)),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_hub_surface_capsule(
+    painter: &egui::Painter,
+    rect: Rect,
+    style: SurfaceStyle,
+    hov_t: f32,
+    highlighted: bool,
+    accent: Color32,
+    idle_fill_a: u8,
+    idle_border_a: u8,
+    alpha: f32,
+) {
+    let round = match style {
+        SurfaceStyle::Glass => rect.height() * 0.5,
+        SurfaceStyle::SolidMatte => 9.0,
+    };
+    let (fill, border_col) = match style {
+        SurfaceStyle::Glass => {
+            let fill = if highlighted {
+                let tint = 0.14 + 0.08 * hov_t;
+                let base = 16.0 + 18.0 * hov_t;
+                let a = (178.0 + 36.0 * hov_t).round() as u8;
+                Color32::from_rgba_premultiplied(
+                    (base + f32::from(accent.r()) * tint).min(255.0).round() as u8,
+                    (base + f32::from(accent.g()) * tint).min(255.0).round() as u8,
+                    ((base + 6.0) + f32::from(accent.b()) * tint).min(255.0).round() as u8,
+                    a,
+                )
+            } else {
+                let base_a = f32::from(idle_fill_a) + (182.0 - f32::from(idle_fill_a)) * hov_t;
+                let r = (14.0 + 26.0 * hov_t).round() as u8;
+                let g = (17.0 + 26.0 * hov_t).round() as u8;
+                let b = (24.0 + 30.0 * hov_t).round() as u8;
+                Color32::from_rgba_premultiplied(r, g, b, base_a.round() as u8)
+            };
+            let border = if highlighted {
+                mul_alpha(accent, 0.78 + 0.22 * hov_t)
+            } else {
+                let ba = (f32::from(idle_border_a) + (140.0 - f32::from(idle_border_a)) * hov_t)
+                    .round() as u8;
+                premul_white(ba)
+            };
+            (fill, border)
+        }
+        SurfaceStyle::SolidMatte => {
+            let fill = if highlighted {
+                Color32::from_rgba_premultiplied(
+                    (34.0 + f32::from(accent.r()) * 0.16).min(255.0) as u8,
+                    (36.0 + f32::from(accent.g()) * 0.16).min(255.0) as u8,
+                    (42.0 + f32::from(accent.b()) * 0.16).min(255.0) as u8,
+                    238,
+                )
+            } else {
+                Color32::from_rgba_premultiplied(
+                    (26.0 + 18.0 * hov_t) as u8,
+                    (28.0 + 19.0 * hov_t) as u8,
+                    (33.0 + 22.0 * hov_t) as u8,
+                    (222.0 + 18.0 * hov_t) as u8,
+                )
+            };
+            let border = if highlighted || hov_t > 0.2 {
+                mul_alpha(accent, 0.65 + 0.35 * hov_t)
+            } else {
+                Color32::from_rgba_premultiplied(64, 68, 76, 220)
+            };
+            (fill, border)
+        }
+    };
+    let stroke_w = if highlighted { 1.35_f32 } else { 1.0_f32 };
+    painter.rect(
+        rect,
+        Rounding::same(round),
+        mul_alpha(fill, alpha),
+        Stroke::new(stroke_w, mul_alpha(border_col, alpha)),
+    );
+}
+
+fn paint_hub_tooltip(
+    ctx: &egui::Context,
+    top_center: Pos2,
+    text: &str,
+    style: SurfaceStyle,
+    clarity: f32,
+    alpha: f32,
+) {
+    let lp = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("koko_hub_tooltip"),
+    ));
+    let font = FontId::proportional(11.5);
+    let galley = lp.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    let size = Vec2::new(galley.size().x + 22.0, 26.0);
+    let rect = Rect::from_min_size(
+        Pos2::new(top_center.x - size.x * 0.5, top_center.y),
+        size,
+    );
+    let (fill, border, round) = match style {
+        SurfaceStyle::Glass => {
+            let bg_a = ((0.55 + 0.28 * clarity) * 255.0 * alpha).round() as u8;
+            (
+                Color32::from_rgba_premultiplied(
+                    (14.0 * alpha).round() as u8,
+                    (17.0 * alpha).round() as u8,
+                    (24.0 * alpha).round() as u8,
+                    bg_a,
+                ),
+                mul_alpha(premul_white(78), alpha),
+                Rounding::same(13.0),
+            )
+        }
+        SurfaceStyle::SolidMatte => (
+            mul_alpha(Color32::from_rgba_premultiplied(26, 28, 33, 236), alpha),
+            mul_alpha(Color32::from_rgba_premultiplied(64, 68, 76, 225), alpha),
+            Rounding::same(8.0),
+        ),
+    };
+    lp.rect(rect, round, fill, Stroke::new(1.0_f32, border));
+    lp.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        mul_alpha(premul_white(245), alpha),
+    );
+}
+
+#[derive(Clone, Copy)]
+enum HubIconShape {
+    Gear,
+    Gamepad,
+    Weather(WeatherIconKind),
+}
+
+impl HubIconShape {
+    fn cache_key(self) -> &'static str {
+        match self {
+            HubIconShape::Gear => "hub_gear",
+            HubIconShape::Gamepad => "hub_gamepad",
+            HubIconShape::Weather(WeatherIconKind::Clear) => "hub_wx_clear",
+            HubIconShape::Weather(WeatherIconKind::PartlyCloudy) => "hub_wx_partly",
+            HubIconShape::Weather(WeatherIconKind::Cloudy) => "hub_wx_cloudy",
+            HubIconShape::Weather(WeatherIconKind::Rain) => "hub_wx_rain",
+            HubIconShape::Weather(WeatherIconKind::Snow) => "hub_wx_snow",
+            HubIconShape::Weather(WeatherIconKind::Storm) => "hub_wx_storm",
+            HubIconShape::Weather(WeatherIconKind::Fog) => "hub_wx_fog",
+        }
+    }
+}
+
+fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = (k - (a - b).abs()).max(0.0) / k;
+    a.min(b) - h * h * k * 0.25
+}
+
+fn sd_circle(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    (px - cx).hypot(py - cy) - r
+}
+
+fn sd_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = (bax * bax + bay * bay).max(1e-6);
+    let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h) - r
+}
+
+fn sd_rbox(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - hx + r;
+    let qy = (py - cy).abs() - hy + r;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn sd_cloud(px: f32, py: f32, cx: f32, cy: f32, s: f32) -> f32 {
+    let d1 = sd_circle(px, py, cx + 0.05 * s, cy - 0.14 * s, 0.27 * s);
+    let d2 = sd_circle(px, py, cx - 0.24 * s, cy + 0.04 * s, 0.21 * s);
+    let d3 = sd_circle(px, py, cx + 0.30 * s, cy + 0.05 * s, 0.19 * s);
+    let d4 = sd_rbox(px, py, cx + 0.03 * s, cy + 0.11 * s, 0.36 * s, 0.14 * s, 0.12 * s);
+    smin(smin(d1, d2, 0.06 * s), smin(d3, d4, 0.06 * s), 0.05 * s)
+}
+
+fn cov_from_sdf(d: f32) -> f32 {
+    let feather = 0.022_f32;
+    ((-d / feather) + 0.5).clamp(0.0, 1.0)
+}
+
+fn over_layer(acc: &mut [f32; 4], col: [f32; 3], cov: f32) {
+    if cov <= 0.001 {
+        return;
+    }
+    let inv = 1.0 - cov;
+    acc[0] = col[0] * cov + acc[0] * inv;
+    acc[1] = col[1] * cov + acc[1] * inv;
+    acc[2] = col[2] * cov + acc[2] * inv;
+    acc[3] = cov + acc[3] * inv;
+}
+
+fn render_hub_icon_sdf(shape: HubIconShape) -> ColorImage {
+    if matches!(shape, HubIconShape::Gamepad) {
+        return render_gamepad_icon_sdf();
+    }
+    const SZ: usize = 96;
+    const SS: usize = 4;
+    let mut rgba = Vec::with_capacity(SZ * SZ * 4);
+    for py_i in 0..SZ {
+        for px_i in 0..SZ {
+            let mut sum = [0.0_f32; 4];
+            for sy in 0..SS {
+                let y = ((py_i as f32 + (sy as f32 + 0.5) / SS as f32) / SZ as f32) * 2.0 - 1.0;
+                for sx in 0..SS {
+                    let x = ((px_i as f32 + (sx as f32 + 0.5) / SS as f32) / SZ as f32) * 2.0 - 1.0;
+                    let mut p = [0.0_f32; 4];
+                    match shape {
+                        HubIconShape::Gear => {
+                            let r = x.hypot(y);
+                            let ang = y.atan2(x);
+                            let sector = std::f32::consts::FRAC_PI_4;
+                            let ma = ang.rem_euclid(sector) - sector * 0.5;
+                            let tx = r * ma.cos();
+                            let ty = r * ma.sin();
+                            let d_ring = r - 0.52;
+                            let d_tooth = sd_rbox(tx, ty, 0.58, 0.0, 0.16, 0.105, 0.045);
+                            let d_body = smin(d_ring, d_tooth, 0.045);
+                            let d_hole = 0.23 - r;
+                            let d = d_body.max(d_hole);
+                            over_layer(&mut p, [1.0, 1.0, 1.0], cov_from_sdf(d));
+                        }
+                        HubIconShape::Gamepad => unreachable!(),
+                        HubIconShape::Weather(kind) => {
+                            let sun_col = [0.99, 0.85, 0.26];
+                            let cloud_shade = (0.94 - (y + 0.3).clamp(0.0, 0.8) * 0.12).clamp(0.84, 1.0);
+                            let cloud_col = [cloud_shade, cloud_shade + 0.02, 1.0_f32.min(cloud_shade + 0.05)];
+                            let rain_col = [0.49, 0.83, 0.99];
+                            let snow_col = [0.76, 0.91, 1.0];
+                            let mist_col = [0.90, 0.94, 0.98];
+
+                            match kind {
+                                WeatherIconKind::Clear => {
+                                    let d_sun = sd_circle(x, y, 0.0, 0.0, 0.34);
+                                    let r = x.hypot(y);
+                                    let ang = y.atan2(x);
+                                    let sector = std::f32::consts::FRAC_PI_4;
+                                    let ma = ang.rem_euclid(sector) - sector * 0.5;
+                                    let rx = r * ma.cos();
+                                    let ry = r * ma.sin();
+                                    let d_ray = sd_capsule(rx, ry, 0.49, 0.0, 0.68, 0.0, 0.055);
+                                    let sun_grad = [
+                                        0.99,
+                                        (0.88 - y * 0.16).clamp(0.65, 0.95),
+                                        (0.32 - y * 0.14).clamp(0.12, 0.48),
+                                    ];
+                                    over_layer(&mut p, sun_grad, cov_from_sdf(d_sun.min(d_ray)));
+                                }
+                                WeatherIconKind::PartlyCloudy => {
+                                    let d_sun = sd_circle(x, y, -0.25, -0.20, 0.27);
+                                    over_layer(&mut p, sun_col, cov_from_sdf(d_sun));
+                                    let d_cl = sd_cloud(x, y, 0.08, 0.12, 0.95);
+                                    over_layer(&mut p, cloud_col, cov_from_sdf(d_cl));
+                                }
+                                WeatherIconKind::Cloudy => {
+                                    let d_cl = sd_cloud(x, y, 0.0, 0.04, 1.05);
+                                    over_layer(&mut p, cloud_col, cov_from_sdf(d_cl));
+                                }
+                                WeatherIconKind::Rain => {
+                                    let d_cl = sd_cloud(x, y, 0.0, -0.14, 0.92);
+                                    over_layer(&mut p, cloud_col, cov_from_sdf(d_cl));
+                                    let r1 = sd_capsule(x, y, -0.25, 0.30, -0.35, 0.56, 0.052);
+                                    let r2 = sd_capsule(x, y, 0.02, 0.34, -0.08, 0.60, 0.052);
+                                    let r3 = sd_capsule(x, y, 0.29, 0.30, 0.19, 0.56, 0.052);
+                                    over_layer(&mut p, rain_col, cov_from_sdf(r1.min(r2).min(r3)));
+                                }
+                                WeatherIconKind::Snow => {
+                                    let d_cl = sd_cloud(x, y, 0.0, -0.14, 0.92);
+                                    over_layer(&mut p, cloud_col, cov_from_sdf(d_cl));
+                                    let s1 = sd_circle(x, y, -0.25, 0.42, 0.082);
+                                    let s2 = sd_circle(x, y, 0.02, 0.52, 0.082);
+                                    let s3 = sd_circle(x, y, 0.29, 0.42, 0.082);
+                                    over_layer(&mut p, snow_col, cov_from_sdf(s1.min(s2).min(s3)));
+                                }
+                                WeatherIconKind::Storm => {
+                                    let d_cl = sd_cloud(x, y, 0.0, -0.16, 0.92);
+                                    over_layer(&mut p, cloud_col, cov_from_sdf(d_cl));
+                                    let b1 = sd_capsule(x, y, 0.08, 0.14, -0.11, 0.39, 0.055);
+                                    let b2 = sd_capsule(x, y, -0.11, 0.39, 0.10, 0.39, 0.052);
+                                    let b3 = sd_capsule(x, y, 0.10, 0.39, -0.09, 0.66, 0.052);
+                                    over_layer(&mut p, sun_col, cov_from_sdf(b1.min(b2).min(b3)));
+                                }
+                                WeatherIconKind::Fog => {
+                                    let m1 = sd_capsule(x, y, -0.48, -0.28, 0.38, -0.28, 0.075);
+                                    let m2 = sd_capsule(x, y, -0.34, 0.0, 0.52, 0.0, 0.075);
+                                    let m3 = sd_capsule(x, y, -0.44, 0.28, 0.42, 0.28, 0.075);
+                                    over_layer(&mut p, mist_col, cov_from_sdf(m1.min(m2).min(m3)));
+                                }
+                            }
+                        }
+                    }
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    sum[3] += p[3];
+                }
+            }
+            let inv_n = 1.0 / ((SS * SS) as f32);
+            let avg_a = sum[3] * inv_n;
+            let a_u8 = (avg_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if avg_a > 0.002 {
+                let r = (((sum[0] * inv_n) / avg_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = (((sum[1] * inv_n) / avg_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = (((sum[2] * inv_n) / avg_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgba.extend_from_slice(&[r, g, b, a_u8]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([SZ, SZ], &rgba)
+}
+
+fn paint_music_glyph(
+    painter: &egui::Painter,
+    c: Pos2,
+    color: Color32,
+    playing: bool,
+    time_s: f64,
+) {
+    let heights = if playing {
+        let t = time_s as f32;
+        [
+            5.5 + ((t * 5.2).sin() * 0.5 + 0.5) * 7.5,
+            6.0 + ((t * 6.4 + 1.8).sin() * 0.5 + 0.5) * 8.0,
+            5.0 + ((t * 5.8 + 3.4).sin() * 0.5 + 0.5) * 7.0,
+        ]
+    } else {
+        [6.5, 11.0, 6.0]
+    };
+    for (i, h) in heights.iter().enumerate() {
+        let x = c.x + (i as f32 - 1.0) * 4.4;
+        let bar = Rect::from_center_size(Pos2::new(x, c.y), Vec2::new(2.5, *h));
+        painter.rect_filled(bar, Rounding::same(1.25), color);
+    }
+}
+
+fn paint_live_wallpaper(
+    painter: &egui::Painter,
+    screen: Rect,
+    tex: &TextureHandle,
+    video_size: Option<[u32; 2]>,
+    fit: WallpaperFit,
+    alpha: f32,
+) {
+    let [tw, th] = tex.size();
+    let [vw, vh] = video_size.unwrap_or([tw as u32, th as u32]);
+    let vw = (vw.max(1)) as f32;
+    let vh = (vh.max(1)) as f32;
+    let sw = screen.width().max(1.0);
+    let sh = screen.height().max(1.0);
+    let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let tint = premul_white((alpha.clamp(0.0, 1.0) * 255.0).round() as u8);
+
+    match fit {
+        WallpaperFit::Stretch => {
+            painter.image(tex.id(), screen, full_uv, tint);
+        }
+        WallpaperFit::Cover => {
+            let v_aspect = vw / vh;
+            let s_aspect = sw / sh;
+            let uv = if v_aspect > s_aspect {
+                let u_span = (s_aspect / v_aspect).clamp(0.01, 1.0);
+                let u0 = (1.0 - u_span) * 0.5;
+                Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u0 + u_span, 1.0))
+            } else {
+                let v_span = (v_aspect / s_aspect).clamp(0.01, 1.0);
+                let v0 = (1.0 - v_span) * 0.5;
+                Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, v0 + v_span))
+            };
+            painter.image(tex.id(), screen, uv, tint);
+        }
+        WallpaperFit::Contain => {
+            painter.rect_filled(screen, Rounding::ZERO, mul_alpha(Color32::BLACK, alpha));
+            let scale = (sw / vw).min(sh / vh);
+            let dest = Rect::from_center_size(screen.center(), Vec2::new(vw * scale, vh * scale));
+            painter.image(tex.id(), dest, full_uv, tint);
+        }
+        WallpaperFit::Center => {
+            painter.rect_filled(screen, Rounding::ZERO, mul_alpha(Color32::BLACK, alpha));
+            let draw_w = vw.min(sw);
+            let draw_h = vh.min(sh);
+            let u_span = (draw_w / vw).clamp(0.01, 1.0);
+            let v_span = (draw_h / vh).clamp(0.01, 1.0);
+            let u0 = (1.0 - u_span) * 0.5;
+            let v0 = (1.0 - v_span) * 0.5;
+            let dest = Rect::from_center_size(screen.center(), Vec2::new(draw_w, draw_h));
+            let uv = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u0 + u_span, v0 + v_span));
+            painter.image(tex.id(), dest, uv, tint);
+        }
+    }
+}
+
+fn paint_vertical_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, u8)]) {
+    if stops.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    for &(t, a) in stops {
+        let tt = t.clamp(0.0, 1.0);
+        let y = rect.min.y + (rect.max.y - rect.min.y) * tt;
+        let col = Color32::from_rgba_premultiplied(0, 0, 0, a);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.min.x, y),
+            uv,
+            color: col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.max.x, y),
+            uv,
+            color: col,
+        });
+    }
+    for row in 0..stops.len() - 1 {
+        let i0 = (row * 2) as u32;
+        let i1 = i0 + 1;
+        let i2 = i0 + 2;
+        let i3 = i0 + 3;
+        mesh.indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn elide_text_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_w: f32) -> String {
+    let full_w = painter
+        .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    if full_w <= max_w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        cand.push('…');
+        let w = painter
+            .layout_no_wrap(cand, font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "…".to_string()
+    } else {
+        out.push('…');
+        out
+    }
+}
+
+fn draw_shadowed_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: egui::Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let shadow_a = ((180.0 * (f32::from(color.a()) / 255.0)).round()) as u8;
+    painter.text(
+        pos + Vec2::new(0.0, 1.2),
+        align,
+        text,
+        font.clone(),
+        Color32::from_rgba_premultiplied(0, 0, 0, shadow_a),
+    );
+    painter.text(pos, align, text, font, color);
+}
+
+fn icon_style_cache_key(cfg: &LauncherConfig) -> String {
+    format!(
+        "{:?}|{}|{}",
+        cfg.settings.app_icon_style,
+        cfg.settings.app_icon_size,
+        cfg.settings.app_hover_zoom
+    )
+}
+
+fn is_full_bleed_icon(pixels: &[u8], w: u32, h: u32) -> bool {
+    if w < 16 || h < 16 || pixels.len() != (w * h * 4) as usize {
+        return false;
+    }
+    let mut total = 0u32;
+    let mut opaque = 0u32;
+    let x_hi = w - 2;
+    let y_hi = h - 2;
+    for x in (1..w.saturating_sub(1)).step_by((w / 16).max(1) as usize) {
+        for y in [1, y_hi] {
+            total += 1;
+            if pixels[((y * w + x) * 4 + 3) as usize] >= 180 {
+                opaque += 1;
+            }
+        }
+    }
+    for y in (1..h.saturating_sub(1)).step_by((h / 16).max(1) as usize) {
+        for x in [1, x_hi] {
+            total += 1;
+            if pixels[((y * w + x) * 4 + 3) as usize] >= 180 {
+                opaque += 1;
+            }
+        }
+    }
+    total > 0 && (opaque * 100 / total) >= 70
+}
+
+fn apply_icon_style(pixels: &mut [u8], style: &IconColorStyle) {
+    match style {
+        IconColorStyle::Color => {}
+        IconColorStyle::Monochrome => {
+            for px in pixels.chunks_exact_mut(4) {
+                let lum =
+                    ((u16::from(px[0]) * 77 + u16::from(px[1]) * 150 + u16::from(px[2]) * 29) >> 8)
+                        as u8;
+                px[0] = lum;
+                px[1] = lum;
+                px[2] = lum;
+            }
+        }
+    }
+}
+
+fn dominant_card_color(pixels: &[u8]) -> Color32 {
+    let mut r_sum = 0.0_f32;
+    let mut g_sum = 0.0_f32;
+    let mut b_sum = 0.0_f32;
+    let mut weight = 0.0_f32;
+    for px in pixels.chunks_exact(4) {
+        if px[3] < 24 {
+            continue;
+        }
+        let w = f32::from(px[3]) / 255.0;
+        r_sum += f32::from(px[0]) * w;
+        g_sum += f32::from(px[1]) * w;
+        b_sum += f32::from(px[2]) * w;
+        weight += w;
+    }
+    if weight <= 0.05 {
+        return Color32::from_rgba_premultiplied(36, 40, 48, 235);
+    }
+    let a = 235.0_f32 / 255.0;
+    let r = (r_sum / weight).clamp(24.0, 220.0) * a;
+    let g = (g_sum / weight).clamp(24.0, 220.0) * a;
+    let b = (b_sum / weight).clamp(24.0, 220.0) * a;
+    Color32::from_rgba_premultiplied(r as u8, g as u8, b as u8, 235)
+}
