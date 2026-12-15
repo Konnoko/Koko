@@ -17,8 +17,9 @@ use crate::weather::{fetch_weather, WeatherData, WeatherIconKind};
 use crate::windows_api::{
     apply_rounded_corners_by_title, current_windows_wallpaper_path, desktop_in_front,
     extract_file_icon_rgba, is_fullscreen_busy, is_taskbar_autohide, is_windows_dark_theme,
-    launch_target, pin_overlay_to_bottom_now, set_taskbar_visible, sync_overlay_bottom_pin,
-    taskbar_work_insets_px, trim_working_set,
+    launch_target, pin_overlay_to_bottom_now, restore_desktop_icons_on_exit,
+    set_desktop_icons_visible, set_overlay_pill_region, set_taskbar_visible,
+    sync_overlay_bottom_pin, taskbar_work_insets_px, trim_working_set,
 };
 use crate::xinput_pad::{
     XboxPad, PAD_A, PAD_B, PAD_DIRECTIONS, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_UP,
@@ -162,6 +163,13 @@ enum MediaWorkerCmd {
     Command(MediaCommand, f64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupHintStep {
+    Desktop,
+    Settings,
+    None,
+}
+
 pub struct KokoApp {
     paths: AppPaths,
     config: LauncherConfig,
@@ -271,6 +279,17 @@ pub struct KokoApp {
     settings_vp_title: &'static str,
     settings_vp_dwm_applied: bool,
     onboarding: Option<OnboardingWizard>,
+    desktop_peek: bool,
+    desktop_peek_t: f32,
+    desktop_toggle_rect: Option<Rect>,
+    hub_settings_rect: Option<Rect>,
+    startup_hint_step: StartupHintStep,
+}
+
+impl Drop for KokoApp {
+    fn drop(&mut self) {
+        restore_desktop_icons_on_exit();
+    }
 }
 
 impl KokoApp {
@@ -296,6 +315,13 @@ impl KokoApp {
             Some(OnboardingWizard::new(&config))
         } else {
             None
+        };
+        let startup_hint_step = if !config.settings.hide_desktop_hint {
+            StartupHintStep::Desktop
+        } else if !config.settings.hide_settings_hint {
+            StartupHintStep::Settings
+        } else {
+            StartupHintStep::None
         };
         let mut app = Self {
             paths,
@@ -391,8 +417,16 @@ impl KokoApp {
             settings_vp_size: Vec2::ZERO,
             settings_vp_title: "",
             settings_vp_dwm_applied: false,
+            startup_hint_step,
             onboarding,
+            desktop_peek: false,
+            desktop_peek_t: 0.0,
+            desktop_toggle_rect: None,
+            hub_settings_rect: None,
         };
+        if app.onboarding.is_none() {
+            set_desktop_icons_visible(false);
+        }
         app.trigger_weather_fetch();
         app.trigger_desktop_accent_scan();
         app
@@ -1261,6 +1295,22 @@ impl eframe::App for KokoApp {
             }
         }
 
+        let peek_raw = ctx.animate_bool_with_time(
+            egui::Id::new("koko_desktop_peek_t"),
+            self.desktop_peek,
+            0.28,
+        );
+        let peek_eased = if self.desktop_peek {
+            ease_out_cubic(peek_raw)
+        } else {
+            1.0 - ease_out_cubic(1.0 - peek_raw)
+        };
+        self.desktop_peek_t = peek_eased;
+        let peek_animating = peek_raw > 0.001 && peek_raw < 0.999;
+        if peek_animating {
+            ctx.request_repaint();
+        }
+
         // Update active drag target & handle smooth drag release
         let mut drag_just_finished = false;
         if let Some(drag) = &mut self.drag_state {
@@ -1499,6 +1549,14 @@ impl eframe::App for KokoApp {
                 OnboardingAction::Completed {
                     fetch_missing_covers_for_steam,
                 } => {
+                    self.startup_hint_step = if !self.config.settings.hide_desktop_hint {
+                        StartupHintStep::Desktop
+                    } else if !self.config.settings.hide_settings_hint {
+                        StartupHintStep::Settings
+                    } else {
+                        StartupHintStep::None
+                    };
+                    set_desktop_icons_visible(false);
                     self.first_paint_at = Some(Instant::now());
                     self.startup_done = false;
                     self.started_at = Instant::now();
@@ -1769,10 +1827,11 @@ impl eframe::App for KokoApp {
         let margin_x = 45.0_f32 + tb_left.max(tb_right);
         let top_y = 18.0_f32 + tb_top;
 
-        // Staggered startup entrance curves
+        // Staggered startup entrance curves + smooth desktop peek transition
         let bg_alpha = self.startup_segment(0.0, 0.44).0;
-        let (top_alpha, top_dy) = self.startup_segment(0.04, 0.42);
+        let (top_alpha, top_dy) = self.startup_segment_raw(0.04, 0.42);
         let sep_alpha = self.startup_segment(0.16, 0.40).0;
+        let hub_other_vis = (1.0 - self.desktop_peek_t * 1.25).clamp(0.0, 1.0);
 
         // Live Wallpaper + Background brightness + smooth GPU gradient scrims
         let clarity = (self.config.settings.ui_clarity as f32 / 100.0).clamp(0.0, 1.0);
@@ -1806,9 +1865,10 @@ impl eframe::App for KokoApp {
             .show(ctx, |ui| {
                 // Top-left Weather when Top Center Hub is off
                 let mut left_bottom = top_y_eff;
+                let classic_alpha = top_alpha * hub_other_vis;
                 if !self.config.settings.top_hub_enabled
                     && self.config.settings.show_weather
-                    && top_alpha > 0.01
+                    && classic_alpha > 0.01
                 {
                     let fg = ui.painter();
                     let wx_text = match &self.weather {
@@ -1824,7 +1884,7 @@ impl eframe::App for KokoApp {
                         egui::Align2::LEFT_TOP,
                         &wx_text,
                         FontId::proportional(self.config.settings.weather_font_size as f32),
-                        mul_alpha(premul_white(230), top_alpha),
+                        mul_alpha(premul_white(230), classic_alpha),
                     );
                     left_bottom += self.config.settings.weather_font_size as f32 + 12.0;
                 }
@@ -1863,14 +1923,14 @@ impl eframe::App for KokoApp {
                         classic_ctrl_wanted,
                         0.24,
                     );
-                    if classic_ctrl_vis > 0.01 && top_alpha > 0.01 {
+                    if classic_ctrl_vis > 0.01 && classic_alpha > 0.01 {
                         let badge_rect = Rect::from_min_size(
                             Pos2::new(margin_x, left_bottom),
                             Vec2::splat(36.0),
                         );
                         let idle_fill_a = ((0.22 + 0.36 * clarity) * 255.0).round() as u8;
                         let idle_border_a = ((0.12 + 0.18 * clarity) * 255.0).round() as u8;
-                        let eff_a = top_alpha * classic_ctrl_vis;
+                        let eff_a = classic_alpha * classic_ctrl_vis;
                         paint_hub_surface_capsule(
                             ui.painter(),
                             badge_rect,
@@ -1900,6 +1960,53 @@ impl eframe::App for KokoApp {
                     }
 
                     if top_alpha > 0.01 {
+                        let classic_toggle_x = (screen.max.x - 98.0 - tb_right)
+                            * (1.0 - self.desktop_peek_t)
+                            + (screen.center().x - 18.0) * self.desktop_peek_t;
+                        let classic_toggle_rect = Rect::from_min_size(
+                            Pos2::new(
+                                (classic_toggle_x * ppp).round() / ppp,
+                                (top_y_eff * ppp).round() / ppp,
+                            ),
+                            Vec2::splat(36.0),
+                        );
+                        self.desktop_toggle_rect = Some(classic_toggle_rect);
+                        let ct_resp = ui.allocate_rect(classic_toggle_rect, Sense::click());
+                        let ct_hov = ctx.animate_bool_with_time(
+                            egui::Id::new("classic_desktop_toggle_hov"),
+                            ct_resp.hovered(),
+                            0.15,
+                        );
+                        paint_hub_surface_capsule(
+                            ui.painter(),
+                            classic_toggle_rect,
+                            self.config.settings.surface_style,
+                            ct_hov,
+                            false,
+                            overlay_accent,
+                            ((0.22 + 0.36 * clarity) * 255.0).round() as u8,
+                            ((0.12 + 0.18 * clarity) * 255.0).round() as u8,
+                            top_alpha,
+                        );
+                        let inner_scale =
+                            f32::from(self.config.settings.hub_icon_scale).clamp(80.0, 150.0)
+                                / 100.0;
+                        paint_home_arrow_glyph(
+                            ui.painter(),
+                            classic_toggle_rect.center(),
+                            mul_alpha(
+                                premul_white(if ct_hov > 0.1 { 255 } else { 238 }),
+                                top_alpha,
+                            ),
+                            inner_scale,
+                            self.desktop_peek_t,
+                        );
+                        if ct_resp.clicked() {
+                            self.toggle_desktop_peek(ctx);
+                        }
+                    }
+
+                    if classic_alpha > 0.01 {
                         let dots_rect = Rect::from_min_size(
                             Pos2::new(screen.max.x - 54.0 - tb_right, top_y_eff),
                             Vec2::new(34.0, 26.0),
@@ -1919,7 +2026,7 @@ impl eframe::App for KokoApp {
                                 } else {
                                     ((0.12 + 0.24 * clarity) * 255.0).round() as u8
                                 };
-                                (bg, Stroke::new(1.0_f32, mul_alpha(premul_white(ba), top_alpha)), Rounding::same(8.0))
+                                (bg, Stroke::new(1.0_f32, mul_alpha(premul_white(ba), classic_alpha)), Rounding::same(8.0))
                             }
                             SurfaceStyle::SolidMatte => (
                                 if hov {
@@ -1935,7 +2042,7 @@ impl eframe::App for KokoApp {
                                         } else {
                                             Color32::from_rgba_premultiplied(64, 68, 76, 220)
                                         },
-                                        top_alpha,
+                                        classic_alpha,
                                     ),
                                 ),
                                 Rounding::same(7.0),
@@ -1944,12 +2051,12 @@ impl eframe::App for KokoApp {
                         ui.painter().rect(
                             dots_rect,
                             dots_round,
-                            mul_alpha(dots_bg, top_alpha),
+                            mul_alpha(dots_bg, classic_alpha),
                             dots_stroke,
                         );
 
                         let c = dots_rect.center();
-                        let dot_col = mul_alpha(premul_white(if hov { 255 } else { 220 }), top_alpha);
+                        let dot_col = mul_alpha(premul_white(if hov { 255 } else { 220 }), classic_alpha);
                         let dot_r = 1.35_f32;
                         ui.painter().circle_filled(Pos2::new(c.x - 5.5, c.y), dot_r, dot_col);
                         ui.painter().circle_filled(Pos2::new(c.x, c.y), dot_r, dot_col);
@@ -1958,6 +2065,7 @@ impl eframe::App for KokoApp {
                         if dots_resp.clicked() {
                             self.settings_ui.open = !self.settings_ui.open;
                             if self.settings_ui.open {
+                                self.settings_ui.tab = settings::SettingsTab::General;
                                 ctx.send_viewport_cmd_to(
                                     egui::ViewportId::from_hash_of("koko_settings_viewport"),
                                     egui::ViewportCommand::Focus,
@@ -1998,7 +2106,7 @@ impl eframe::App for KokoApp {
                         *cur
                     };
 
-                    if music_vis_t > 0.01 && top_alpha > 0.01 {
+                    if music_vis_t > 0.01 && classic_alpha > 0.01 {
                         let mut card_pos = card_pos_base;
                         card_pos.y += (1.0 - music_vis_t) * 12.0;
                         let card_order = if self.settings_ui.open {
@@ -2016,7 +2124,7 @@ impl eframe::App for KokoApp {
                                     card_ui,
                                     ctx,
                                     card_pos,
-                                    music_vis_t * top_alpha,
+                                    music_vis_t * classic_alpha,
                                     clarity,
                                     overlay_accent,
                                 );
@@ -3009,10 +3117,30 @@ impl eframe::App for KokoApp {
         let live_status = self.live_engine.status();
         let job_was_active = self.settings_ui.job_rx.is_some();
         let modal_was_open = self.settings_ui.edit_modal.is_some();
-        let wants_settings_vp = self.settings_ui.open
-            || self.settings_ui.add_choice_open
-            || self.settings_ui.edit_modal.is_some()
-            || self.settings_ui.picker_modal.is_some();
+        if self.desktop_peek && self.desktop_peek_t >= 0.99 {
+            if let Some(r) = self.desktop_toggle_rect {
+                let pad = 2.0_f32;
+                let l = ((r.min.x - screen.min.x - pad) * ppp).floor() as i32;
+                let t = ((r.min.y - screen.min.y - pad) * ppp).floor() as i32;
+                let r_px = ((r.max.x - screen.min.x + pad) * ppp).ceil() as i32;
+                let b_px = ((r.max.y - screen.min.y + pad) * ppp).ceil() as i32;
+                let rad = match self.config.settings.surface_style {
+                    SurfaceStyle::FrostedAcrylic => {
+                        ((r.height() + pad * 2.0) * ppp).round() as i32
+                    }
+                    SurfaceStyle::SolidMatte => (10.0 * ppp).round() as i32,
+                };
+                set_overlay_pill_region(Some([l, t, r_px, b_px]), rad);
+            }
+        } else {
+            set_overlay_pill_region(None, 0);
+        }
+
+        let wants_settings_vp = !self.desktop_peek
+            && (self.settings_ui.open
+                || self.settings_ui.add_choice_open
+                || self.settings_ui.edit_modal.is_some()
+                || self.settings_ui.picker_modal.is_some());
 
         let prev_vp_key = (
             self.settings_ui.open,
@@ -3157,6 +3285,7 @@ impl eframe::App for KokoApp {
             || !self.app_visual_offsets.is_empty()
             || !self.game_reveal_anims.is_empty()
             || !self.startup_done
+            || peek_animating
             || self.classic_music_moving
             || self.hub_music_hover_until.is_some()
             || self.pad_preview_until.is_some()
@@ -3176,6 +3305,10 @@ impl eframe::App for KokoApp {
             2000
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        restore_desktop_icons_on_exit();
     }
 }
 
@@ -3421,7 +3554,7 @@ impl KokoApp {
         }
     }
 
-    fn startup_segment(&self, delay_s: f32, dur_s: f32) -> (f32, f32) {
+    fn startup_segment_raw(&self, delay_s: f32, dur_s: f32) -> (f32, f32) {
         if !self.config.settings.startup_animation_enabled || self.startup_done {
             return (1.0, 0.0);
         }
@@ -3431,6 +3564,28 @@ impl KokoApp {
         let raw = ((elapsed - delay_s) / dur_s.max(0.05)).clamp(0.0, 1.0);
         let e = ease_out_cubic(raw);
         (e, (1.0 - e) * 16.0)
+    }
+
+    fn startup_segment(&self, delay_s: f32, dur_s: f32) -> (f32, f32) {
+        let (a, dy) = self.startup_segment_raw(delay_s, dur_s);
+        let peek_vis = (1.0 - self.desktop_peek_t).clamp(0.0, 1.0);
+        (a * peek_vis, dy + self.desktop_peek_t * 20.0)
+    }
+
+    fn toggle_desktop_peek(&mut self, ctx: &egui::Context) {
+        self.desktop_peek = !self.desktop_peek;
+        set_overlay_pill_region(None, 0);
+        if self.desktop_peek {
+            self.settings_ui.open = false;
+            self.settings_ui.add_choice_open = false;
+            self.settings_ui.edit_modal = None;
+            self.settings_ui.picker_modal = None;
+            self.hub_music_hover_until = None;
+            set_desktop_icons_visible(true);
+        } else {
+            set_desktop_icons_visible(false);
+        }
+        ctx.request_repaint();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3522,20 +3677,27 @@ impl KokoApp {
             0.0
         };
 
-        let mut widths: Vec<(u8, f32)> = Vec::with_capacity(4);
-        if show_ctrl_slot {
-            widths.push((0, icon_d * ctrl_icon_vis));
+        let peek_t = self.desktop_peek_t;
+        let other_vis = (1.0 - peek_t * 1.25).clamp(0.0, 1.0);
+        let eff_gap = gap * other_vis;
+
+        let mut widths: Vec<(u8, f32)> = Vec::with_capacity(5);
+        widths.push((4, icon_d));
+        if other_vis > 0.02 {
+            if show_ctrl_slot {
+                widths.push((0, icon_d * ctrl_icon_vis * other_vis));
+            }
+            if show_wx {
+                widths.push((1, wx_w * other_vis));
+            }
+            if show_music_slot {
+                widths.push((2, icon_d * music_icon_vis * other_vis));
+            }
+            widths.push((3, icon_d * other_vis));
         }
-        if show_wx {
-            widths.push((1, wx_w));
-        }
-        if show_music_slot {
-            widths.push((2, icon_d * music_icon_vis));
-        }
-        widths.push((3, icon_d));
 
         let total_w: f32 = widths.iter().map(|(_, w)| snap_px(w.max(2.0))).sum::<f32>()
-            + (widths.len().saturating_sub(1) as f32) * gap;
+            + (widths.len().saturating_sub(1) as f32) * eff_gap;
         let mut cur_x = snap_px(screen.center().x - total_w * 0.5);
         let top_y = snap_px(top_y);
         let mut music_center_x = screen.center().x;
@@ -3547,12 +3709,71 @@ impl KokoApp {
         let surface_style = self.config.settings.surface_style;
         let ptr_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
 
+        let other_alpha = alpha * other_vis;
         for (kind, w) in widths {
             let w_snap = snap_px(w.max(2.0));
             let rect = Rect::from_min_size(Pos2::new(cur_x, top_y), Vec2::new(w_snap, icon_d));
-            cur_x = snap_px(cur_x + w_snap + gap);
+            cur_x = snap_px(cur_x + w_snap + eff_gap);
 
             match kind {
+                4 => {
+                    self.desktop_toggle_rect = Some(rect);
+                    let resp = ui.allocate_rect(rect, Sense::click());
+                    let hov_t = ctx.animate_bool_with_time(
+                        egui::Id::new("hub_desktop_toggle_hov"),
+                        resp.hovered(),
+                        0.15,
+                    );
+                    let desktop_hint_active = self.startup_hint_step == StartupHintStep::Desktop
+                        && other_vis > 0.75
+                        && !self.desktop_peek
+                        && !self.settings_ui.open;
+                    paint_hub_surface_capsule(
+                        ui.painter(),
+                        rect,
+                        surface_style,
+                        hov_t,
+                        desktop_hint_active,
+                        accent,
+                        idle_fill_a,
+                        idle_border_a,
+                        alpha,
+                    );
+                    let glyph_col = mul_alpha(
+                        premul_white(if hov_t > 0.1 { 255 } else { 238 }),
+                        alpha,
+                    );
+                    paint_home_arrow_glyph(
+                        ui.painter(),
+                        rect.center(),
+                        glyph_col,
+                        inner_scale,
+                        peek_t,
+                    );
+                    if hov_t > 0.04
+                        && !self.desktop_peek
+                        && self.startup_hint_step != StartupHintStep::Desktop
+                    {
+                        paint_hub_tooltip(
+                            ctx,
+                            Pos2::new(rect.center().x, rect.max.y + 8.0),
+                            "Show Desktop",
+                            surface_style,
+                            clarity,
+                            hov_t * alpha,
+                        );
+                    }
+                    if resp.clicked() {
+                        if self.startup_hint_step == StartupHintStep::Desktop {
+                            self.startup_hint_step = if !self.config.settings.hide_settings_hint {
+                                StartupHintStep::Settings
+                            } else {
+                                StartupHintStep::None
+                            };
+                        }
+                        self.toggle_desktop_peek(ctx);
+                    }
+                }
                 0 => {
                     let resp = ui.allocate_rect(rect, Sense::hover());
                     let hov_t = ctx.animate_bool_with_time(
@@ -3560,7 +3781,7 @@ impl KokoApp {
                         resp.hovered(),
                         0.15,
                     );
-                    let eff_a = alpha * ctrl_icon_vis;
+                    let eff_a = other_alpha * ctrl_icon_vis;
                     paint_hub_surface_capsule(
                         ui.painter(),
                         rect,
@@ -3622,46 +3843,48 @@ impl KokoApp {
                         accent,
                         idle_fill_a,
                         idle_border_a,
-                        alpha,
+                        other_alpha,
                     );
-                    let wx_shape = HubIconShape::Weather(wx_kind);
-                    let wx_tex = self.hub_icon_tex(ctx, wx_shape, wx_side);
-                    let wx_snap = (wx_side * ppp).round().clamp(12.0, 128.0) / ppp;
-                    let wx_cx = rect.min.x + 20.0 + wx_icon_pad * 0.5;
-                    let icon_rect = Rect::from_min_size(
-                        Pos2::new(
-                            snap_px(wx_cx - wx_snap * 0.5),
-                            snap_px(rect.center().y - wx_snap * 0.5),
-                        ),
-                        Vec2::splat(wx_snap),
-                    );
-                    egui::Image::new(egui::load::SizedTexture::new(
-                        wx_tex.id(),
-                        icon_rect.size(),
-                    ))
-                    .tint(premul_white((alpha * 255.0).round() as u8))
-                    .paint_at(ui, icon_rect);
+                    if other_vis > 0.35 {
+                        let wx_shape = HubIconShape::Weather(wx_kind);
+                        let wx_tex = self.hub_icon_tex(ctx, wx_shape, wx_side);
+                        let wx_snap = (wx_side * ppp).round().clamp(12.0, 128.0) / ppp;
+                        let wx_cx = rect.min.x + 20.0 + wx_icon_pad * 0.5;
+                        let icon_rect = Rect::from_min_size(
+                            Pos2::new(
+                                snap_px(wx_cx - wx_snap * 0.5),
+                                snap_px(rect.center().y - wx_snap * 0.5),
+                            ),
+                            Vec2::splat(wx_snap),
+                        );
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            wx_tex.id(),
+                            icon_rect.size(),
+                        ))
+                        .tint(premul_white((other_alpha * 255.0).round() as u8))
+                        .paint_at(ui, icon_rect);
 
-                    draw_shadowed_text(
-                        ui.painter(),
-                        Pos2::new(rect.min.x + 34.0 + wx_icon_pad, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &wx_short,
-                        wx_font.clone(),
-                        mul_alpha(premul_white(if hov_t > 0.1 { 255 } else { 242 }), alpha),
-                    );
-                    if resp.clicked() {
+                        draw_shadowed_text(
+                            ui.painter(),
+                            Pos2::new(rect.min.x + 34.0 + wx_icon_pad, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &wx_short,
+                            wx_font.clone(),
+                            mul_alpha(premul_white(if hov_t > 0.1 { 255 } else { 242 }), other_alpha),
+                        );
+                    }
+                    if resp.clicked() && other_vis > 0.5 {
                         self.weather_rx = None;
                         self.trigger_weather_fetch();
                     }
-                    if hov_t > 0.04 {
+                    if hov_t > 0.04 && other_vis > 0.5 {
                         paint_hub_tooltip(
                             ctx,
                             Pos2::new(rect.center().x, rect.max.y + 8.0),
                             &wx_full,
                             surface_style,
                             clarity,
-                            hov_t * alpha,
+                            hov_t * other_alpha,
                         );
                     }
                 }
@@ -3672,7 +3895,7 @@ impl KokoApp {
                         resp.hovered(),
                         0.15,
                     );
-                    let eff_a = alpha * music_icon_vis;
+                    let eff_a = other_alpha * music_icon_vis;
                     paint_hub_surface_capsule(
                         ui.painter(),
                         rect,
@@ -3746,46 +3969,55 @@ impl KokoApp {
                     music_hovered_icon = resp.hovered();
                 }
                 _ => {
+                    self.hub_settings_rect = Some(rect);
                     let resp = ui.allocate_rect(rect, Sense::click());
                     let hov_t = ctx.animate_bool_with_time(
                         egui::Id::new("hub_settings_hov"),
                         resp.hovered() || self.settings_ui.open,
                         0.15,
                     );
+                    let settings_hint_active = self.startup_hint_step == StartupHintStep::Settings
+                        && other_vis > 0.75
+                        && !self.desktop_peek
+                        && !self.settings_ui.open;
                     paint_hub_surface_capsule(
                         ui.painter(),
                         rect,
                         surface_style,
                         hov_t,
-                        self.settings_ui.open,
+                        self.settings_ui.open || settings_hint_active,
                         accent,
                         idle_fill_a,
                         idle_border_a,
-                        alpha,
+                        other_alpha,
                     );
-                    let gear_side = (19.0 * inner_scale).clamp(12.0, 29.0);
-                    let gear_tex = self.hub_icon_tex(ctx, HubIconShape::Gear, gear_side);
-                    let gear_snap = (gear_side * ppp).round().clamp(12.0, 128.0) / ppp;
-                    let icon_rect = Rect::from_min_size(
-                        Pos2::new(
-                            snap_px(rect.center().x - gear_snap * 0.5),
-                            snap_px(rect.center().y - gear_snap * 0.5),
-                        ),
-                        Vec2::splat(gear_snap),
-                    );
-                    let gear_col = mul_alpha(
-                        premul_white(if hov_t > 0.1 { 255 } else { 234 }),
-                        alpha,
-                    );
-                    egui::Image::new(egui::load::SizedTexture::new(
-                        gear_tex.id(),
-                        icon_rect.size(),
-                    ))
-                    .tint(gear_col)
-                    .paint_at(ui, icon_rect);
-                    if resp.clicked() {
+                    if other_vis > 0.35 {
+                        let gear_side = (19.0 * inner_scale).clamp(12.0, 29.0);
+                        let gear_tex = self.hub_icon_tex(ctx, HubIconShape::Gear, gear_side);
+                        let gear_snap = (gear_side * ppp).round().clamp(12.0, 128.0) / ppp;
+                        let icon_rect = Rect::from_min_size(
+                            Pos2::new(
+                                snap_px(rect.center().x - gear_snap * 0.5),
+                                snap_px(rect.center().y - gear_snap * 0.5),
+                            ),
+                            Vec2::splat(gear_snap),
+                        );
+                        let gear_col = mul_alpha(
+                            premul_white(if hov_t > 0.1 { 255 } else { 234 }),
+                            other_alpha,
+                        );
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            gear_tex.id(),
+                            icon_rect.size(),
+                        ))
+                        .tint(gear_col)
+                        .paint_at(ui, icon_rect);
+                    }
+                    if resp.clicked() && other_vis > 0.5 {
+                        self.startup_hint_step = StartupHintStep::None;
                         self.settings_ui.open = !self.settings_ui.open;
                         if self.settings_ui.open {
+                            self.settings_ui.tab = settings::SettingsTab::General;
                             ctx.send_viewport_cmd_to(
                                 egui::ViewportId::from_hash_of("koko_settings_viewport"),
                                 egui::ViewportCommand::Focus,
@@ -3817,7 +4049,7 @@ impl KokoApp {
             if active_hover {
                 self.hub_music_hover_until = Some(now + Duration::from_millis(220));
             }
-            let expand_wanted = in_music_preview || active_hover || self.hub_music_hover_until.is_some();
+            let expand_wanted = other_vis > 0.5 && (in_music_preview || active_hover || self.hub_music_hover_until.is_some());
             let expand_t = ctx.animate_bool_with_time(
                 egui::Id::new("hub_music_expand"),
                 expand_wanted,
@@ -3847,6 +4079,269 @@ impl KokoApp {
             }
         } else {
             self.hub_music_hover_until = None;
+        }
+
+        if other_vis > 0.75
+            && alpha > 0.75
+            && !self.desktop_peek
+            && !self.settings_ui.open
+            && self.startup_hint_step != StartupHintStep::None
+        {
+            self.paint_startup_hint_popup(ctx, screen, margin_x, surface_style, clarity, accent, alpha);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_startup_hint_popup(
+        &mut self,
+        ctx: &egui::Context,
+        screen: Rect,
+        margin_x: f32,
+        surface_style: SurfaceStyle,
+        clarity: f32,
+        accent: Color32,
+        alpha: f32,
+    ) {
+        let anchor_rect = match self.startup_hint_step {
+            StartupHintStep::Desktop => self.desktop_toggle_rect,
+            StartupHintStep::Settings => self.hub_settings_rect,
+            StartupHintStep::None => None,
+        };
+        let Some(anchor) = anchor_rect else {
+            return;
+        };
+
+        let popup_w = 356.0_f32;
+        let popup_x = (anchor.center().x - popup_w * 0.5)
+            .clamp(margin_x, (screen.max.x - margin_x - popup_w).max(margin_x));
+        let popup_y = anchor.max.y + 12.0;
+
+        let is_desktop_step = self.startup_hint_step == StartupHintStep::Desktop;
+        let (title, body, btn_label) = if is_desktop_step {
+            (
+                "Show your Windows desktop",
+                "Press this button to go back to your Windows desktop, and press it again to return to Koko!",
+                if self.config.settings.hide_settings_hint {
+                    "Got it!"
+                } else {
+                    "Next"
+                },
+            )
+        } else {
+            (
+                "Here are your settings!",
+                "In case you want to tweak something or close Koko.",
+                "Got it!",
+            )
+        };
+
+        let (bg_col, border_col, round) = match surface_style {
+            SurfaceStyle::FrostedAcrylic => (
+                Color32::from_rgba_premultiplied(
+                    (13.0 * alpha).round() as u8,
+                    (17.0 * alpha).round() as u8,
+                    (26.0 * alpha).round() as u8,
+                    ((0.82 + 0.14 * clarity) * 255.0 * alpha).round() as u8,
+                ),
+                mul_alpha(premul_white(74), alpha),
+                Rounding::same(16.0),
+            ),
+            SurfaceStyle::SolidMatte => (
+                mul_alpha(Color32::from_rgba_premultiplied(24, 26, 32, 246), alpha),
+                mul_alpha(Color32::from_rgba_premultiplied(78, 84, 96, 232), alpha),
+                Rounding::same(14.0),
+            ),
+        };
+
+        let mut advance = false;
+        let area_resp = egui::Area::new(egui::Id::new("koko_startup_hint_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(popup_x, popup_y))
+            .show(ctx, |area_ui| {
+                let frame = egui::Frame::none()
+                    .fill(bg_col)
+                    .stroke(Stroke::new(1.0_f32, border_col))
+                    .rounding(round)
+                    .inner_margin(egui::Margin::same(18.0));
+                frame.show(area_ui, |ui| {
+                    ui.set_width(popup_w - 36.0);
+                    ui.horizontal(|top_ui| {
+                        top_ui.label(
+                            egui::RichText::new(title)
+                                .size(15.5)
+                                .strong()
+                                .color(mul_alpha(premul_white(252), alpha)),
+                        );
+                        top_ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |r_ui| {
+                                if r_ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("×")
+                                                .size(16.0)
+                                                .color(mul_alpha(premul_white(195), alpha)),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    advance = true;
+                                }
+                            },
+                        );
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(body)
+                            .size(13.5)
+                            .color(mul_alpha(premul_white(226), alpha)),
+                    );
+
+                    ui.add_space(13.0);
+                    let mut checked = if is_desktop_step {
+                        self.config.settings.hide_desktop_hint
+                    } else {
+                        self.config.settings.hide_settings_hint
+                    };
+                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 28.0),
+                        egui::Sense::click(),
+                    );
+                    if row_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if row_resp.clicked() {
+                        checked = !checked;
+                        if is_desktop_step {
+                            self.config.settings.hide_desktop_hint = checked;
+                        } else {
+                            self.config.settings.hide_settings_hint = checked;
+                        }
+                        let _ = self.config.save(&self.paths.config_file);
+                    }
+
+                    let box_size = 18.0_f32;
+                    let box_rect = Rect::from_min_size(
+                        Pos2::new(row_rect.min.x, row_rect.center().y - box_size * 0.5),
+                        Vec2::splat(box_size),
+                    );
+                    let p = ui.painter();
+                    if checked {
+                        let chk_fill = mul_alpha(accent, 0.92 * alpha);
+                        p.rect_filled(box_rect, Rounding::same(4.5), chk_fill);
+                        p.rect_stroke(
+                            box_rect,
+                            Rounding::same(4.5),
+                            Stroke::new(1.5_f32, mul_alpha(premul_white(235), alpha)),
+                        );
+                        let tick_col = mul_alpha(premul_white(255), alpha);
+                        let tick_stroke = Stroke::new(2.0_f32, tick_col);
+                        let a = Pos2::new(box_rect.min.x + 4.2, box_rect.min.y + 9.4);
+                        let b = Pos2::new(box_rect.min.x + 7.6, box_rect.min.y + 13.0);
+                        let c = Pos2::new(box_rect.min.x + 13.8, box_rect.min.y + 5.6);
+                        p.line_segment([a, b], tick_stroke);
+                        p.line_segment([b, c], tick_stroke);
+                        p.circle_filled(a, 1.0, tick_col);
+                        p.circle_filled(b, 1.0, tick_col);
+                        p.circle_filled(c, 1.0, tick_col);
+                    } else {
+                        let box_bg = mul_alpha(
+                            premul_white(if row_resp.hovered() { 38 } else { 24 }),
+                            alpha,
+                        );
+                        let box_border = mul_alpha(
+                            premul_white(if row_resp.hovered() { 225 } else { 180 }),
+                            alpha,
+                        );
+                        p.rect_filled(box_rect, Rounding::same(4.5), box_bg);
+                        p.rect_stroke(
+                            box_rect,
+                            Rounding::same(4.5),
+                            Stroke::new(1.5_f32, box_border),
+                        );
+                    }
+                    p.text(
+                        Pos2::new(box_rect.max.x + 10.0, row_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "Don't show this message again.",
+                        FontId::proportional(13.0),
+                        mul_alpha(
+                            premul_white(if row_resp.hovered() { 248 } else { 230 }),
+                            alpha,
+                        ),
+                    );
+
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |btn_ui| {
+                        let btn_fill = Color32::from_rgba_premultiplied(
+                            (f32::from(accent.r()) * 0.30).round() as u8,
+                            (f32::from(accent.g()) * 0.30).round() as u8,
+                            (f32::from(accent.b()) * 0.30).round() as u8,
+                            (195.0 * alpha).round() as u8,
+                        );
+                        let btn_stroke = Stroke::new(1.0_f32, mul_alpha(accent, 0.65 * alpha));
+                        if btn_ui
+                            .add_sized(
+                                Vec2::new(84.0, 30.0),
+                                egui::Button::new(
+                                    egui::RichText::new(btn_label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(mul_alpha(premul_white(250), alpha)),
+                                )
+                                .fill(btn_fill)
+                                .stroke(btn_stroke)
+                                .rounding(Rounding::same(9.0)),
+                            )
+                            .clicked()
+                        {
+                            advance = true;
+                        }
+                    });
+                });
+            });
+
+        // Paint a crisp upward pointer caret directly beneath the target Hub icon
+        let caret_x = anchor
+            .center()
+            .x
+            .clamp(area_resp.response.rect.min.x + 18.0, area_resp.response.rect.max.x - 18.0);
+        let caret_y = area_resp.response.rect.min.y;
+        let lp = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("koko_startup_hint_caret"),
+        ));
+        lp.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(caret_x - 6.0, caret_y + 0.5),
+                Pos2::new(caret_x, caret_y - 5.5),
+                Pos2::new(caret_x + 6.0, caret_y + 0.5),
+            ],
+            bg_col,
+            Stroke::NONE,
+        ));
+        lp.line_segment(
+            [Pos2::new(caret_x - 6.0, caret_y), Pos2::new(caret_x, caret_y - 5.5)],
+            Stroke::new(1.0_f32, border_col),
+        );
+        lp.line_segment(
+            [Pos2::new(caret_x, caret_y - 5.5), Pos2::new(caret_x + 6.0, caret_y)],
+            Stroke::new(1.0_f32, border_col),
+        );
+
+        if advance {
+            if is_desktop_step {
+                self.startup_hint_step = if !self.config.settings.hide_settings_hint {
+                    StartupHintStep::Settings
+                } else {
+                    StartupHintStep::None
+                };
+            } else {
+                self.startup_hint_step = StartupHintStep::None;
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -4721,6 +5216,65 @@ impl HubIconShape {
             HubIconShape::Weather(WeatherIconKind::Fog) => HUB_WX_FOG_PNG,
         }
     }
+}
+
+fn paint_home_arrow_glyph(
+    painter: &egui::Painter,
+    c: Pos2,
+    color: Color32,
+    scale: f32,
+    flip_t: f32,
+) {
+    // Option A: pure-outline continuous minimalist rounded house (zero fill) + separated arrow.
+    let u = 0.84 * scale.clamp(0.75, 1.45);
+    let pt = |vx: f32, vy: f32| Pos2::new(c.x + (vx - 12.0) * u, c.y + (vy - 12.5) * u);
+    let stroke_w = (1.75 * u).max(1.25);
+    let stroke = Stroke::new(stroke_w, color);
+    let cap_r = stroke_w * 0.5;
+
+    let mut house_pts = vec![
+        pt(11.6, 11.4),
+        pt(16.5, 6.7),
+        pt(21.4, 11.4),
+        pt(21.4, 17.1),
+    ];
+    for t in [0.33_f32, 0.67, 1.0] {
+        let mt = 1.0 - t;
+        let x = mt * mt * 21.4 + 2.0 * mt * t * 21.4 + t * t * 20.0;
+        let y = mt * mt * 17.1 + 2.0 * mt * t * 18.5 + t * t * 18.5;
+        house_pts.push(pt(x, y));
+    }
+    house_pts.push(pt(13.0, 18.5));
+    for t in [0.33_f32, 0.67, 1.0] {
+        let mt = 1.0 - t;
+        let x = mt * mt * 13.0 + 2.0 * mt * t * 11.6 + t * t * 11.6;
+        let y = mt * mt * 18.5 + 2.0 * mt * t * 18.5 + t * t * 17.1;
+        house_pts.push(pt(x, y));
+    }
+    for i in 0..house_pts.len() {
+        let a = house_pts[i];
+        let b = house_pts[(i + 1) % house_pts.len()];
+        painter.line_segment([a, b], stroke);
+        painter.circle_filled(a, cap_r, color);
+    }
+
+    let f = flip_t.clamp(0.0, 1.0);
+    let angle = f * std::f32::consts::PI;
+    let dir = Vec2::new(angle.cos(), angle.sin());
+    let perp = Vec2::new(-dir.y, dir.x);
+    let arrow_c = pt(5.05, 12.8);
+    let tip = arrow_c + dir * (2.8 * u);
+    let tail = arrow_c - dir * (2.8 * u);
+    let wing_a = tip - dir * (2.45 * u) + perp * (2.35 * u);
+    let wing_b = tip - dir * (2.45 * u) - perp * (2.35 * u);
+
+    painter.line_segment([tail, tip], stroke);
+    painter.line_segment([wing_a, tip], stroke);
+    painter.line_segment([wing_b, tip], stroke);
+    painter.circle_filled(tail, cap_r, color);
+    painter.circle_filled(tip, cap_r, color);
+    painter.circle_filled(wing_a, cap_r, color);
+    painter.circle_filled(wing_b, cap_r, color);
 }
 
 fn paint_music_glyph(

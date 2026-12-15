@@ -130,6 +130,8 @@ pub struct LauncherSettings {
     pub top_hub_enabled: bool,
     pub hub_icon_scale: u16,
     pub startup_animation_enabled: bool,
+    pub hide_desktop_hint: bool,
+    pub hide_settings_hint: bool,
 
     // Live Wallpaper
     pub live_wallpaper_enabled: bool,
@@ -194,6 +196,8 @@ impl Default for LauncherSettings {
             top_hub_enabled: true,
             hub_icon_scale: 100,
             startup_animation_enabled: true,
+            hide_desktop_hint: false,
+            hide_settings_hint: false,
             live_wallpaper_enabled: false,
             live_wallpaper_path: String::new(),
             live_wallpaper_fit: WallpaperFit::Cover,

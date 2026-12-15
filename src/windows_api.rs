@@ -16,9 +16,10 @@ mod win_impl {
         CloseHandle, BOOL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        DeleteObject, GetDC, GetDeviceCaps, GetDIBits, GetMonitorInfoW, GetObjectW,
-        MonitorFromPoint, MonitorFromWindow, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-        DIB_RGB_COLORS, HBITMAP, HGDIOBJ, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        CreateRoundRectRgn, DeleteObject, GetDC, GetDeviceCaps, GetDIBits, GetMonitorInfoW,
+        GetObjectW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SetWindowRgn, BITMAP,
+        BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HGDIOBJ, HRGN, LOGPIXELSX,
+        MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     };
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
@@ -36,13 +37,13 @@ mod win_impl {
         SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, DestroyIcon, EnumWindows, FindWindowW, GetClassNameW,
-        GetForegroundWindow, GetIconInfo, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-        SetWindowLongPtrW, SetWindowPos, GWLP_WNDPROC, GWL_EXSTYLE, HICON, HWND_BOTTOM, ICONINFO,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WINDOWPOS,
-        WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT,
+        CallWindowProcW, DefWindowProcW, DestroyIcon, EnumWindows, FindWindowExW, FindWindowW,
+        GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindowLongPtrW, GetWindowLongW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, HICON,
+        HWND_BOTTOM, ICONINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+        SW_SHOWNA, SW_SHOWNORMAL, WINDOWPOS, WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -368,6 +369,121 @@ mod win_impl {
                 );
             }
         }
+    }
+
+    static DESKTOP_ICONS_HIDDEN_BY_KOKO: AtomicBool = AtomicBool::new(false);
+    static OVERLAY_PILL_REGION: OnceLock<Mutex<Option<[i32; 4]>>> = OnceLock::new();
+
+    struct EnumDefViewCtx {
+        found: isize,
+    }
+
+    unsafe extern "system" fn enum_workerw_defview_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut cls_buf = [0u16; MAX_PATH as usize];
+        let len = GetClassNameW(hwnd, &mut cls_buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            if cls == "WorkerW" || cls == "Progman" {
+                let defview_cls = to_wide("SHELLDLL_DefView");
+                if let Ok(defview) = FindWindowExW(
+                    hwnd,
+                    HWND::default(),
+                    PCWSTR(defview_cls.as_ptr()),
+                    PCWSTR::null(),
+                ) {
+                    if !defview.0.is_null() {
+                        let ctx = &mut *(lparam.0 as *mut EnumDefViewCtx);
+                        ctx.found = defview.0 as isize;
+                        return BOOL(0);
+                    }
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe fn find_desktop_icons_hwnd() -> Option<HWND> {
+        let progman_cls = to_wide("Progman");
+        let defview_cls = to_wide("SHELLDLL_DefView");
+        if let Ok(progman) = FindWindowW(PCWSTR(progman_cls.as_ptr()), PCWSTR::null()) {
+            if !progman.0.is_null() {
+                if let Ok(defview) = FindWindowExW(
+                    progman,
+                    HWND::default(),
+                    PCWSTR(defview_cls.as_ptr()),
+                    PCWSTR::null(),
+                ) {
+                    if !defview.0.is_null() {
+                        return Some(defview);
+                    }
+                }
+            }
+        }
+        let mut ctx = EnumDefViewCtx { found: 0 };
+        let _ = EnumWindows(
+            Some(enum_workerw_defview_cb),
+            LPARAM(&mut ctx as *mut EnumDefViewCtx as isize),
+        );
+        if ctx.found != 0 {
+            Some(HWND(ctx.found as *mut c_void))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_desktop_icons_visible(visible: bool) {
+        unsafe {
+            let Some(defview) = find_desktop_icons_hwnd() else {
+                return;
+            };
+            if !visible {
+                if IsWindowVisible(defview).as_bool() {
+                    DESKTOP_ICONS_HIDDEN_BY_KOKO.store(true, Ordering::SeqCst);
+                    let _ = ShowWindow(defview, SW_HIDE);
+                }
+            } else if DESKTOP_ICONS_HIDDEN_BY_KOKO.swap(false, Ordering::SeqCst) {
+                let _ = ShowWindow(defview, SW_SHOWNA);
+            }
+        }
+    }
+
+    pub fn set_overlay_pill_region(pill_rect_px: Option<[i32; 4]>, corner_radius_px: i32) {
+        let state = OVERLAY_PILL_REGION.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        if *guard == pill_rect_px {
+            return;
+        }
+        *guard = pill_rect_px;
+        unsafe {
+            let Some(hwnd) = find_own_overlay_hwnd() else {
+                return;
+            };
+            match pill_rect_px {
+                Some([l, t, r, b]) => {
+                    let rgn = CreateRoundRectRgn(
+                        l,
+                        t,
+                        r,
+                        b,
+                        corner_radius_px.max(0),
+                        corner_radius_px.max(0),
+                    );
+                    if !rgn.is_invalid() {
+                        let _ = SetWindowRgn(hwnd, rgn, true);
+                    }
+                }
+                None => {
+                    let _ = SetWindowRgn(hwnd, HRGN::default(), true);
+                }
+            }
+        }
+    }
+
+    pub fn restore_desktop_icons_on_exit() {
+        set_overlay_pill_region(None, 0);
+        set_desktop_icons_visible(true);
     }
 
     pub fn desktop_in_front() -> bool {
@@ -1314,6 +1430,9 @@ mod win_impl {
     pub fn set_taskbar_visible(_visible: bool) {}
     pub fn sync_overlay_bottom_pin(_pin_bottom: bool) {}
     pub fn pin_overlay_to_bottom_now() {}
+    pub fn set_desktop_icons_visible(_visible: bool) {}
+    pub fn set_overlay_pill_region(_pill_rect_px: Option<[i32; 4]>, _corner_radius_px: i32) {}
+    pub fn restore_desktop_icons_on_exit() {}
     pub fn desktop_in_front() -> bool { true }
     pub fn is_fullscreen_busy() -> bool { false }
     pub fn is_taskbar_autohide() -> bool { false }

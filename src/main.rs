@@ -24,6 +24,7 @@ fn main() -> eframe::Result<()> {
     let paths = AppPaths::resolve();
     let crash_log = paths.config_file.with_file_name("koko_crash.log");
     std::panic::set_hook(Box::new(move |info| {
+        windows_api::restore_desktop_icons_on_exit();
         let msg = format!("{info}\n");
         let _ = std::fs::OpenOptions::new()
             .create(true)
