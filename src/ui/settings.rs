@@ -326,7 +326,7 @@ pub(crate) fn opaque_frame(pal: ThemePalette) -> egui::Frame {
         .inner_margin(egui::Margin::same(16.0))
 }
 
-fn section_card(
+pub(crate) fn section_card(
     ui: &mut egui::Ui,
     pal: ThemePalette,
     title: &str,
@@ -703,22 +703,6 @@ impl OpaqueSettingsState {
 
         match self.tab {
             SettingsTab::General => {
-                section_card(ui, pal, "PROFILE & GREETING", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Your name:");
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut s.user_name).desired_width(220.0))
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    changed |= ui
-                        .checkbox(&mut s.show_greeting, "Show greeting message on desktop")
-                        .changed();
-                });
-
                 section_card(ui, pal, "STARTUP & SYSTEM", |ui| {
                     if ui
                         .checkbox(&mut self.start_with_windows, "Start Koko with Windows")
@@ -1073,6 +1057,16 @@ impl OpaqueSettingsState {
                     changed |= ui
                         .checkbox(&mut s.top_hub_enabled, "Enable Hub Center (top-center bar)")
                         .changed();
+                    ui.add_enabled_ui(s.top_hub_enabled, |ui| {
+                        ui.add_space(4.0);
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut s.hub_icon_scale, 80..=150)
+                                    .suffix("%")
+                                    .text("Inner icons size"),
+                            )
+                            .changed();
+                    });
                     ui.add(
                         egui::Label::new(
                             RichText::new(
@@ -1108,7 +1102,7 @@ impl OpaqueSettingsState {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Classic layout active — Weather appears below the greeting, Settings in the top-right corner, and Music as a standalone card.",
+                                    "Classic layout active — Weather appears at the top-left, Settings in the top-right corner, and Music as a standalone card.",
                                 )
                                 .size(11.5)
                                 .color(pal.muted_ink),

@@ -3,162 +3,167 @@ use std::path::Path;
 
 pub const DEFAULT_ACCENT: [u8; 3] = [37, 99, 235];
 
+const HUE_BINS: usize = 24;
+
 pub fn extract_accent_from_image_file(path: &Path) -> Option<[u8; 3]> {
     let img = image::open(path).ok()?;
-    let small = img.resize_exact(56, 56, image::imageops::FilterType::Triangle);
+    let small = img.resize_exact(64, 64, image::imageops::FilterType::Triangle);
     let rgba = small.to_rgba8();
-    extract_accent_from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
-}
-
-pub fn extract_accent_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<[u8; 3]> {
-    if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
+    let w = rgba.width();
+    let h = rgba.height();
+    let raw = rgba.as_raw();
+    if w == 0 || h == 0 || raw.len() < (w * h * 4) as usize {
         return None;
     }
-
-    let step_x = (width / 32).max(1);
-    let step_y = (height / 32).max(1);
-
-    // 12 hue buckets (30 deg each) + fallback weighted average of vibrant pixels
-    let mut bucket_w = [0.0_f32; 12];
-    let mut bucket_r = [0.0_f32; 12];
-    let mut bucket_g = [0.0_f32; 12];
-    let mut bucket_b = [0.0_f32; 12];
-
-    let mut fallback_w = 0.0_f32;
-    let mut fallback_r = 0.0_f32;
-    let mut fallback_g = 0.0_f32;
-    let mut fallback_b = 0.0_f32;
-
-    for y in (0..height).step_by(step_y as usize) {
-        for x in (0..width).step_by(step_x as usize) {
-            let idx = ((y * width + x) * 4) as usize;
-            let a = rgba[idx + 3];
-            if a < 128 {
-                continue;
-            }
-            let r = f32::from(rgba[idx]) / 255.0;
-            let g = f32::from(rgba[idx + 1]) / 255.0;
-            let b = f32::from(rgba[idx + 2]) / 255.0;
-
-            let (h, s, l) = rgb_to_hsl(r, g, b);
-            let lum_score = (1.0 - ((l - 0.52).abs() * 1.9)).max(0.05);
-
-            fallback_r += r * lum_score;
-            fallback_g += g * lum_score;
-            fallback_b += b * lum_score;
-            fallback_w += lum_score;
-
-            if s < 0.16 || l < 0.10 || l > 0.90 {
-                continue;
-            }
-
-            let weight = s.powf(1.4) * lum_score;
-            let bin = ((h * 12.0).floor() as usize).min(11);
-            bucket_w[bin] += weight;
-            bucket_r[bin] += r * weight;
-            bucket_g[bin] += g * weight;
-            bucket_b[bin] += b * weight;
+    extract_accent_grid(w, h, |x, y| {
+        let idx = ((y * w + x) * 4) as usize;
+        if raw[idx + 3] < 128 {
+            None
+        } else {
+            Some([
+                f32::from(raw[idx]) / 255.0,
+                f32::from(raw[idx + 1]) / 255.0,
+                f32::from(raw[idx + 2]) / 255.0,
+            ])
         }
-    }
-
-    if let Some((best_bin, &best_w)) = bucket_w
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-    {
-        if best_w > 0.05 {
-            let r = ((bucket_r[best_bin] / best_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-            let g = ((bucket_g[best_bin] / best_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-            let b = ((bucket_b[best_bin] / best_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-            return Some([r, g, b]);
-        }
-    }
-
-    if fallback_w > 0.01 {
-        let r = ((fallback_r / fallback_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-        let g = ((fallback_g / fallback_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-        let b = ((fallback_b / fallback_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-        return Some([r, g, b]);
-    }
-
-    None
+    })
 }
 
 pub fn extract_accent_from_color32(pixels: &[Color32], width: u32, height: u32) -> Option<[u8; 3]> {
     if width == 0 || height == 0 || pixels.len() < (width * height) as usize {
         return None;
     }
+    extract_accent_grid(width, height, |x, y| {
+        let c = pixels[(y * width + x) as usize];
+        Some([
+            f32::from(c.r()) / 255.0,
+            f32::from(c.g()) / 255.0,
+            f32::from(c.b()) / 255.0,
+        ])
+    })
+}
 
-    let step_x = (width / 32).max(1);
-    let step_y = (height / 32).max(1);
+fn extract_accent_grid<F>(width: u32, height: u32, sample: F) -> Option<[u8; 3]>
+where
+    F: Fn(u32, u32) -> Option<[f32; 3]>,
+{
+    let x0 = (width / 25).min(width.saturating_sub(1));
+    let y0 = (height / 25).min(height.saturating_sub(1));
+    let x1 = (width - x0).max(x0 + 1);
+    let y1 = (height - y0).max(y0 + 1);
 
-    let mut bucket_w = [0.0_f32; 12];
-    let mut bucket_r = [0.0_f32; 12];
-    let mut bucket_g = [0.0_f32; 12];
-    let mut bucket_b = [0.0_f32; 12];
+    let span_x = x1 - x0;
+    let span_y = y1 - y0;
+    let step_x = (span_x / 48).max(1);
+    let step_y = (span_y / 48).max(1);
+
+    let mut bucket_w = [0.0_f32; HUE_BINS];
+    let mut bucket_r = [0.0_f32; HUE_BINS];
+    let mut bucket_g = [0.0_f32; HUE_BINS];
+    let mut bucket_b = [0.0_f32; HUE_BINS];
 
     let mut fallback_w = 0.0_f32;
     let mut fallback_r = 0.0_f32;
     let mut fallback_g = 0.0_f32;
     let mut fallback_b = 0.0_f32;
 
-    for y in (0..height).step_by(step_y as usize) {
-        for x in (0..width).step_by(step_x as usize) {
-            let c = pixels[(y * width + x) as usize];
-            let r = f32::from(c.r()) / 255.0;
-            let g = f32::from(c.g()) / 255.0;
-            let b = f32::from(c.b()) / 255.0;
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            if let Some([r, g, b]) = sample(x, y) {
+                let max = r.max(g).max(b);
+                let min = r.min(g).min(b);
+                let chroma = max - min;
+                let (h, s_hsl, l) = rgb_to_hsl(r, g, b);
 
-            let (h, s, l) = rgb_to_hsl(r, g, b);
-            let lum_score = (1.0 - ((l - 0.52).abs() * 1.9)).max(0.05);
+                let fb_tone = (1.0 - (l - 0.50).abs() * 1.4).max(0.08);
+                fallback_r += r * fb_tone;
+                fallback_g += g * fb_tone;
+                fallback_b += b * fb_tone;
+                fallback_w += fb_tone;
 
-            fallback_r += r * lum_score;
-            fallback_g += g * lum_score;
-            fallback_b += b * lum_score;
-            fallback_w += lum_score;
+                if chroma >= 0.025 && s_hsl >= 0.16 && max >= 0.06 && l <= 0.93 {
+                    let tone = if l < 0.10 {
+                        0.60 + 0.40 * (l / 0.10)
+                    } else if l > 0.85 {
+                        0.60 + 0.40 * ((0.94 - l) / 0.09)
+                    } else {
+                        1.0
+                    }
+                    .clamp(0.40, 1.0);
 
-            if s < 0.16 || l < 0.10 || l > 0.90 {
-                continue;
+                    let weight = s_hsl * s_hsl * tone;
+                    let bin = ((h * HUE_BINS as f32).floor() as usize).min(HUE_BINS - 1);
+                    bucket_w[bin] += weight;
+                    bucket_r[bin] += r * weight;
+                    bucket_g[bin] += g * weight;
+                    bucket_b[bin] += b * weight;
+                }
             }
+            x += step_x;
+        }
+        y += step_y;
+    }
 
-            let weight = s.powf(1.4) * lum_score;
-            let bin = ((h * 12.0).floor() as usize).min(11);
-            bucket_w[bin] += weight;
-            bucket_r[bin] += r * weight;
-            bucket_g[bin] += g * weight;
-            bucket_b[bin] += b * weight;
+    let mut best_bin = 0usize;
+    let mut best_score = -1.0_f32;
+    for i in 0..HUE_BINS {
+        let prev = (i + HUE_BINS - 1) % HUE_BINS;
+        let next = (i + 1) % HUE_BINS;
+        let score = 0.65 * bucket_w[prev] + bucket_w[i] + 0.65 * bucket_w[next];
+        if score > best_score {
+            best_score = score;
+            best_bin = i;
         }
     }
 
-    if let Some((best_bin, &best_w)) = bucket_w
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-    {
-        if best_w > 0.05 {
-            let r = ((bucket_r[best_bin] / best_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-            let g = ((bucket_g[best_bin] / best_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-            let b = ((bucket_b[best_bin] / best_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-            return Some([r, g, b]);
-        }
-    }
-
-    if fallback_w > 0.01 {
+    let prev = (best_bin + HUE_BINS - 1) % HUE_BINS;
+    let next = (best_bin + 1) % HUE_BINS;
+    let cluster_w = 0.65 * bucket_w[prev] + bucket_w[best_bin] + 0.65 * bucket_w[next];
+    if cluster_w > 0.02 {
+        let r = ((0.65 * bucket_r[prev] + bucket_r[best_bin] + 0.65 * bucket_r[next]) / cluster_w
+            * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let g = ((0.65 * bucket_g[prev] + bucket_g[best_bin] + 0.65 * bucket_g[next]) / cluster_w
+            * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let b = ((0.65 * bucket_b[prev] + bucket_b[best_bin] + 0.65 * bucket_b[next]) / cluster_w
+            * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        Some([r, g, b])
+    } else if fallback_w > 0.01 {
         let r = ((fallback_r / fallback_w) * 255.0).round().clamp(0.0, 255.0) as u8;
         let g = ((fallback_g / fallback_w) * 255.0).round().clamp(0.0, 255.0) as u8;
         let b = ((fallback_b / fallback_w) * 255.0).round().clamp(0.0, 255.0) as u8;
-        return Some([r, g, b]);
+        Some([r, g, b])
+    } else {
+        None
     }
-
-    None
 }
 
 pub fn smooth_lerp_rgb(cur: [u8; 3], target: [u8; 3], t: f32) -> [u8; 3] {
     let k = t.clamp(0.0, 1.0);
+    let step = |c: u8, tg: u8| -> u8 {
+        if c == tg || k <= 0.0 {
+            return c;
+        }
+        let diff = f32::from(tg) - f32::from(c);
+        let delta = diff * k;
+        let next = if delta.abs() < 1.0 {
+            f32::from(c) + diff.signum()
+        } else {
+            f32::from(c) + delta
+        };
+        next.round().clamp(0.0, 255.0) as u8
+    };
     [
-        (f32::from(cur[0]) + (f32::from(target[0]) - f32::from(cur[0])) * k).round() as u8,
-        (f32::from(cur[1]) + (f32::from(target[1]) - f32::from(cur[1])) * k).round() as u8,
-        (f32::from(cur[2]) + (f32::from(target[2]) - f32::from(cur[2])) * k).round() as u8,
+        step(cur[0], target[0]),
+        step(cur[1], target[1]),
+        step(cur[2], target[2]),
     ]
 }
 
@@ -168,11 +173,11 @@ pub fn adapt_accent_for_theme(rgb: [u8; 3], dark_mode: bool) -> Color32 {
         f32::from(rgb[1]) / 255.0,
         f32::from(rgb[2]) / 255.0,
     );
-    let sat = if s < 0.08 { s } else { s.clamp(0.45, 0.88) };
+    let sat = if s < 0.08 { s } else { s.clamp(0.36, 0.86) };
     let lum = if dark_mode {
-        l.clamp(0.48, 0.64)
+        l.clamp(0.50, 0.66)
     } else {
-        l.clamp(0.38, 0.52)
+        l.clamp(0.36, 0.50)
     };
     let (r, g, b) = hsl_to_rgb(h, sat, lum);
     Color32::from_rgb(

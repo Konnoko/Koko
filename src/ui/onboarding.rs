@@ -1,9 +1,9 @@
 use crate::catalog::{scan_steam_catalog, scan_system_catalog, CatalogItem, CatalogKind};
-use crate::config::{AppPaths, LauncherConfig, SettingsTheme, TileItem};
+use crate::config::{AppPaths, LauncherConfig, SettingsTheme, SurfaceStyle, TileItem};
 use crate::steam::fetch_steam_cover;
 use crate::ui::settings::{
     accent_button, apply_settings_style, choice_chip, opaque_frame, secondary_button,
-    small_secondary_button, ThemePalette,
+    section_card, small_secondary_button, ThemePalette,
 };
 use crate::windows_api::extract_file_icon_rgba;
 use eframe::egui::{
@@ -328,16 +328,14 @@ impl CatalogPickerModal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WizardStep {
-    WelcomeName,
     SteamGames,
     NonSteamGames,
     Programs,
+    Customize,
 }
 
 pub struct OnboardingWizard {
     step: WizardStep,
-    user_name: String,
-    settings_theme: SettingsTheme,
 
     steam_asked: bool,
     steam_scanning: bool,
@@ -364,21 +362,9 @@ pub enum OnboardingAction {
 }
 
 impl OnboardingWizard {
-    pub fn new(config: &LauncherConfig) -> Self {
-        let env_user = std::env::var("USERNAME")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let initial_name = if config.settings.user_name == "Franco" {
-            env_user.unwrap_or_default()
-        } else {
-            config.settings.user_name.clone()
-        };
-
+    pub fn new(_config: &LauncherConfig) -> Self {
         Self {
-            step: WizardStep::WelcomeName,
-            user_name: initial_name,
-            settings_theme: config.settings.settings_theme,
+            step: WizardStep::SteamGames,
             steam_asked: false,
             steam_scanning: false,
             steam_items: Vec::new(),
@@ -537,7 +523,7 @@ impl OnboardingWizard {
         self.poll(ctx);
 
         // Apply live preview choices during onboarding
-        let eff_dark = match self.settings_theme {
+        let eff_dark = match config.settings.settings_theme {
             SettingsTheme::Auto => dark_mode,
             SettingsTheme::Light => false,
             SettingsTheme::Dark => true,
@@ -552,14 +538,14 @@ impl OnboardingWizard {
 
         let mut finish = false;
         let step_idx = match self.step {
-            WizardStep::WelcomeName => 1,
-            WizardStep::SteamGames => 2,
-            WizardStep::NonSteamGames => 3,
-            WizardStep::Programs => 4,
+            WizardStep::SteamGames => 1,
+            WizardStep::NonSteamGames => 2,
+            WizardStep::Programs => 3,
+            WizardStep::Customize => 4,
         };
 
         egui::Window::new(
-            RichText::new("Welcome to Koko")
+            RichText::new("Koko Setup Guide")
                 .size(16.0)
                 .strong()
                 .color(pal.ink),
@@ -573,10 +559,10 @@ impl OnboardingWizard {
             // Step indicator bar
             ui.horizontal(|ui| {
                 for (n, label) in [
-                    (1, "1. Profile"),
-                    (2, "2. Steam"),
-                    (3, "3. Non-Steam Games"),
-                    (4, "4. Applications"),
+                    (1, "1. Steam Games"),
+                    (2, "2. Non-Steam Games"),
+                    (3, "3. Applications"),
+                    (4, "4. Customize"),
                 ] {
                     let active = step_idx == n;
                     let done = step_idx > n;
@@ -596,57 +582,6 @@ impl OnboardingWizard {
             ui.add_space(10.0);
 
             match self.step {
-                WizardStep::WelcomeName => {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Let's set up your desktop launcher")
-                            .size(20.0)
-                            .strong()
-                            .color(pal.ink),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("We'll personalize your greeting and let you pick your favorite games & apps.")
-                            .size(13.0)
-                            .color(pal.muted_ink),
-                    );
-                    ui.add_space(18.0);
-
-                    ui.label(RichText::new("What is your name?").size(13.5).strong().color(pal.ink));
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.user_name)
-                            .hint_text("Type your name (e.g. Franco)")
-                            .desired_width(320.0),
-                    );
-
-                    ui.add_space(16.0);
-                    ui.label(RichText::new("Settings theme").size(13.5).strong().color(pal.ink));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        for (t, lbl) in [
-                            (SettingsTheme::Auto, "Auto (Windows)"),
-                            (SettingsTheme::Light, "Light"),
-                            (SettingsTheme::Dark, "Dark"),
-                        ] {
-                            if choice_chip(ui, pal, self.settings_theme == t, lbl).clicked() {
-                                self.settings_theme = t;
-                                config.settings.settings_theme = t;
-                            }
-                        }
-                    });
-
-                    let foot_pad = (ui.available_height() - 36.0).max(10.0);
-                    ui.add_space(foot_pad);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if accent_button(ui, pal, "Continue").clicked() {
-                                self.step = WizardStep::SteamGames;
-                            }
-                        });
-                    });
-                }
-
                 WizardStep::SteamGames => {
                     ui.label(
                         RichText::new("Auto-detect Steam games?")
@@ -732,16 +667,13 @@ impl OnboardingWizard {
                             });
                     }
 
-                    if self.steam_asked {
+                    if self.steam_asked && !self.steam_scanning {
                         ui.add_space(10.0);
                     } else {
                         let foot_pad = (ui.available_height() - 36.0).max(10.0);
                         ui.add_space(foot_pad);
                     }
                     ui.horizontal(|ui| {
-                        if secondary_button(ui, pal, "Back").clicked() {
-                            self.step = WizardStep::WelcomeName;
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if accent_button(ui, pal, "Continue").clicked() {
                                 self.ensure_system_scan(ctx);
@@ -863,11 +795,21 @@ impl OnboardingWizard {
                             });
                     }
 
-                    ui.add_space(10.0);
+                    let foot_pad = (ui.available_height() - 36.0).max(10.0);
+                    ui.add_space(foot_pad);
                     ui.horizontal(|ui| {
                         if secondary_button(ui, pal, "Back").clicked() {
                             self.step = WizardStep::SteamGames;
                         }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} non-Steam · {} Steam selected",
+                                self.selected_non_steam.len(),
+                                self.selected_steam.len()
+                            ))
+                            .size(12.0)
+                            .color(pal.muted_ink),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if accent_button(ui, pal, "Continue").clicked() {
                                 self.step = WizardStep::Programs;
@@ -972,7 +914,8 @@ impl OnboardingWizard {
                             });
                     }
 
-                    ui.add_space(10.0);
+                    let foot_pad = (ui.available_height() - 36.0).max(10.0);
+                    ui.add_space(foot_pad);
                     ui.horizontal(|ui| {
                         if secondary_button(ui, pal, "Back").clicked() {
                             self.step = WizardStep::NonSteamGames;
@@ -980,6 +923,193 @@ impl OnboardingWizard {
                         ui.label(
                             RichText::new(format!(
                                 "{} apps · {} games selected",
+                                self.selected_apps.len(),
+                                self.selected_steam.len() + self.selected_non_steam.len()
+                            ))
+                            .size(12.0)
+                            .color(pal.muted_ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if accent_button(ui, pal, "Continue").clicked() {
+                                self.step = WizardStep::Customize;
+                            }
+                        });
+                    });
+                }
+
+                WizardStep::Customize => {
+                    ui.label(
+                        RichText::new("Customize Koko's Look & Feel")
+                            .size(18.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.label(
+                        RichText::new("Adjust your colors, surface style, and desktop layout. Everything previews live and can be changed anytime in Settings.")
+                            .size(12.5)
+                            .color(pal.muted_ink),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("onb_customize_scroll")
+                        .max_height(352.0)
+                        .show(ui, |ui| {
+                            let s = &mut config.settings;
+
+                            section_card(ui, pal, "THEME & ACCENT COLORS", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Settings theme:");
+                                    for (t, lbl) in [
+                                        (SettingsTheme::Auto, "Auto (Windows)"),
+                                        (SettingsTheme::Light, "Light"),
+                                        (SettingsTheme::Dark, "Dark"),
+                                    ] {
+                                        if choice_chip(ui, pal, s.settings_theme == t, lbl).clicked() {
+                                            s.settings_theme = t;
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Accent color:");
+                                    if choice_chip(ui, pal, s.sync_accent_with_wallpaper, "Sync with wallpaper")
+                                        .clicked()
+                                    {
+                                        s.sync_accent_with_wallpaper = true;
+                                    }
+                                    if choice_chip(ui, pal, !s.sync_accent_with_wallpaper, "Custom color")
+                                        .clicked()
+                                    {
+                                        s.sync_accent_with_wallpaper = false;
+                                    }
+                                });
+                                if !s.sync_accent_with_wallpaper {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Pick color:");
+                                        let presets: [[u8; 3]; 8] = [
+                                            [37, 99, 235],
+                                            [99, 102, 241],
+                                            [139, 92, 246],
+                                            [236, 72, 153],
+                                            [244, 63, 94],
+                                            [245, 158, 11],
+                                            [16, 185, 129],
+                                            [6, 182, 212],
+                                        ];
+                                        for rgb in presets {
+                                            let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                            let selected = s.custom_accent_rgb == rgb;
+                                            let (rect, resp) =
+                                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                                            ui.painter().rect(
+                                                rect,
+                                                Rounding::same(5.0),
+                                                c,
+                                                Stroke::new(
+                                                    if selected { 2.0_f32 } else { 1.0_f32 },
+                                                    if selected { pal.ink } else { pal.card_border },
+                                                ),
+                                            );
+                                            if resp.clicked() {
+                                                s.custom_accent_rgb = rgb;
+                                            }
+                                        }
+                                        ui.color_edit_button_srgb(&mut s.custom_accent_rgb);
+                                    });
+                                }
+                            });
+
+                            section_card(ui, pal, "SURFACE STYLE & HUB", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Visual style:");
+                                    for (style, label) in [
+                                        (SurfaceStyle::FrostedAcrylic, "Frosted Acrylic"),
+                                        (SurfaceStyle::SolidMatte, "Solid Matte"),
+                                    ] {
+                                        if choice_chip(ui, pal, s.surface_style == style, label).clicked() {
+                                            s.surface_style = style;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.checkbox(&mut s.top_hub_enabled, "Enable Top Center Hub bar");
+                                ui.checkbox(
+                                    &mut s.app_icon_glass_bg,
+                                    "Apply glass card backdrop behind application icons",
+                                );
+                            });
+
+                            section_card(ui, pal, "DESKTOP OVERLAY & LIVE WALLPAPER", |ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut s.bg_brightness, -85..=50)
+                                        .text("Background brightness"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut s.ui_clarity, 0..=100)
+                                        .text("Interface scrim clarity (%)"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut s.taskbar_distance, 0..=300)
+                                        .text("Distance from taskbar (px)"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut s.icon_roundness, 0..=100)
+                                        .text("Icon corner curvature (%)"),
+                                );
+                                ui.add_space(4.0);
+                                let mut show_sep = !s.hide_separator;
+                                if ui
+                                    .checkbox(
+                                        &mut show_sep,
+                                        "Show divider line between Applications and Games",
+                                    )
+                                    .changed()
+                                {
+                                    s.hide_separator = !show_sep;
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Live Wallpaper:");
+                                    if secondary_button(ui, pal, "Choose video…").clicked() {
+                                        if let Some(picked) = rfd::FileDialog::new()
+                                            .add_filter("Videos", &["mp4", "webm", "mkv", "mov", "avi", "wmv"])
+                                            .pick_file()
+                                        {
+                                            s.live_wallpaper_path =
+                                                picked.to_string_lossy().into_owned();
+                                            s.live_wallpaper_enabled = true;
+                                        }
+                                    }
+                                    if !s.live_wallpaper_path.is_empty() {
+                                        if small_secondary_button(ui, pal, "Disable").clicked() {
+                                            s.live_wallpaper_enabled = false;
+                                            s.live_wallpaper_path.clear();
+                                        }
+                                        let file_label = Path::new(&s.live_wallpaper_path)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&s.live_wallpaper_path);
+                                        ui.label(
+                                            RichText::new(file_label)
+                                                .size(11.5)
+                                                .color(pal.muted_ink),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+
+                    let foot_pad = (ui.available_height() - 36.0).max(10.0);
+                    ui.add_space(foot_pad);
+                    ui.horizontal(|ui| {
+                        if secondary_button(ui, pal, "Back").clicked() {
+                            self.step = WizardStep::Programs;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} apps · {} games ready",
                                 self.selected_apps.len(),
                                 self.selected_steam.len() + self.selected_non_steam.len()
                             ))
@@ -999,13 +1129,6 @@ impl OnboardingWizard {
         ctx.set_style(prev_style);
 
         if finish {
-            let trimmed_name = self.user_name.trim();
-            config.settings.user_name = if trimmed_name.is_empty() {
-                "Franco".to_string()
-            } else {
-                trimmed_name.to_string()
-            };
-            config.settings.settings_theme = self.settings_theme;
             config.settings.onboarding_completed = true;
 
             let mut existing_game_paths: HashSet<String> = config

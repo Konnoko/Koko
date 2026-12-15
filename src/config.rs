@@ -94,7 +94,6 @@ impl Default for SurfaceStyle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherSettings {
-    pub user_name: String,
     pub onboarding_completed: bool,
     pub fill_autohide_taskbar: bool,
     pub eco_sleep_enabled: bool,
@@ -112,6 +111,7 @@ pub struct LauncherSettings {
 
     // Hub Center & Startup
     pub top_hub_enabled: bool,
+    pub hub_icon_scale: u16,
     pub startup_animation_enabled: bool,
 
     // Live Wallpaper
@@ -137,8 +137,7 @@ pub struct LauncherSettings {
     pub game_grid_rows: u8,
     pub game_visible_limit: u16,
 
-    // Greeting & Weather
-    pub show_greeting: bool,
+    // Weather
     pub show_weather: bool,
     pub weather_show_city: bool,
     pub weather_font_size: u8,
@@ -163,7 +162,6 @@ pub struct LauncherSettings {
 impl Default for LauncherSettings {
     fn default() -> Self {
         Self {
-            user_name: "Franco".to_string(),
             onboarding_completed: false,
             fill_autohide_taskbar: true,
             eco_sleep_enabled: true,
@@ -172,11 +170,12 @@ impl Default for LauncherSettings {
             sync_accent_with_wallpaper: true,
             custom_accent_rgb: [37, 99, 235],
             bg_brightness: 0,
-            ui_clarity: 45,
-            taskbar_distance: 12,
-            icon_roundness: 38,
+            ui_clarity: 0,
+            taskbar_distance: 0,
+            icon_roundness: 20,
             hide_separator: true,
             top_hub_enabled: true,
+            hub_icon_scale: 100,
             startup_animation_enabled: true,
             live_wallpaper_enabled: false,
             live_wallpaper_path: String::new(),
@@ -195,7 +194,6 @@ impl Default for LauncherSettings {
             game_hover_zoom: 5,
             game_grid_rows: 1,
             game_visible_limit: 0,
-            show_greeting: true,
             show_weather: true,
             weather_show_city: false,
             weather_font_size: 16,

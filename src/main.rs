@@ -35,18 +35,26 @@ fn main() -> eframe::Result<()> {
     let config = LauncherConfig::load(&paths.config_file);
 
     // Direct boot straight to the desktop overlay with minimal GPU buffer overhead.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Koko")
+        .with_icon(std::sync::Arc::new(build_koko_k_icon()))
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        .with_window_level(egui::WindowLevel::AlwaysOnBottom)
+        .with_taskbar(false);
+    if let Some(([mx, my], [mw, mh])) = windows_api::primary_monitor_overlay_bounds() {
+        viewport = viewport
+            .with_position(egui::Pos2::new(mx, my))
+            .with_inner_size(egui::Vec2::new(mw, mh));
+    } else {
+        viewport = viewport.with_maximized(true);
+    }
     let options = eframe::NativeOptions {
         multisampling: 4,
         depth_buffer: 0,
         stencil_buffer: 0,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Koko")
-            .with_icon(std::sync::Arc::new(build_koko_k_icon()))
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_maximized(true)
-            .with_window_level(egui::WindowLevel::AlwaysOnBottom)
-            .with_taskbar(false),
+        viewport,
         ..Default::default()
     };
 

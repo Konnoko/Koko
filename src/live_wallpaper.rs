@@ -3,7 +3,7 @@ use eframe::egui::ColorImage;
 pub struct LiveFramePacket {
     pub image: ColorImage,
     pub video_size: [u32; 2],
-    pub accent_rgb: Option<[u8; 3]>,
+    pub accent: Option<[u8; 3]>,
     pub seq: u64,
 }
 
@@ -479,6 +479,7 @@ mod engine_impl {
             }
 
             if need_reload || active.is_none() {
+                last_accent_sample = Instant::now() - Duration::from_secs(5);
                 if let Some(p) = active.take() {
                     p.close();
                 }
@@ -567,7 +568,7 @@ mod engine_impl {
                                                 let w = surf.width as usize;
                                                 let h = surf.height as usize;
                                                 let pitch = mapped.RowPitch as usize;
-                                                let accent_rgb;
+                                                let accent;
                                                 let mut ci_opt = None;
                                                 if !mapped.pData.is_null() && pitch >= w * 4 {
                                                     let src_bytes = std::slice::from_raw_parts(
@@ -586,8 +587,8 @@ mod engine_impl {
                                                             );
                                                         }
                                                     }
-                                                    accent_rgb = if last_accent_sample.elapsed()
-                                                        >= Duration::from_millis(750)
+                                                    accent = if last_accent_sample.elapsed()
+                                                        >= Duration::from_millis(500)
                                                     {
                                                         last_accent_sample = Instant::now();
                                                         extract_accent_from_color32(
@@ -603,7 +604,7 @@ mod engine_impl {
                                                         pixels,
                                                     });
                                                 } else {
-                                                    accent_rgb = None;
+                                                    accent = None;
                                                 }
                                                 d3d_ctx.Unmap(&surf.staging_tex, 0);
 
@@ -613,7 +614,7 @@ mod engine_impl {
                                                         *g = Some(LiveFramePacket {
                                                             image: ci,
                                                             video_size: [nw, nh],
-                                                            accent_rgb,
+                                                            accent,
                                                             seq,
                                                         });
                                                     }

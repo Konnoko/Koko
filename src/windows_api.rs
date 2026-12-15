@@ -14,9 +14,9 @@ mod win_impl {
     use windows::core::{GUID, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{
-        DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, MonitorFromPoint,
-        MonitorFromWindow, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
-        HBITMAP, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        DeleteObject, GetDC, GetDeviceCaps, GetDIBits, GetMonitorInfoW, GetObjectW,
+        MonitorFromPoint, MonitorFromWindow, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+        DIB_RGB_COLORS, HBITMAP, HGDIOBJ, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
     };
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
@@ -110,6 +110,57 @@ mod win_impl {
         unsafe {
             let proc = GetCurrentProcess();
             let _ = SetProcessWorkingSetSizeEx(proc, usize::MAX, usize::MAX, Default::default());
+        }
+    }
+
+    fn primary_monitor_info() -> Option<MONITORINFO> {
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                Some(mi)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Returns primary monitor logical bounds 1 physical pixel shy of the bottom edge
+    /// so Koko extends behind the Windows 11 taskbar without triggering DWM/NVIDIA
+    /// exclusive-fullscreen promotion (which would break Alt+Z or hide the taskbar on Alt+Tab).
+    pub fn primary_monitor_overlay_bounds() -> Option<([f32; 2], [f32; 2])> {
+        let mi = primary_monitor_info()?;
+        let dpi_scale = unsafe {
+            let hdc = GetDC(HWND::default());
+            let dpi = if !hdc.is_invalid() {
+                let d = GetDeviceCaps(hdc, LOGPIXELSX);
+                let _ = ReleaseDC(HWND::default(), hdc);
+                d
+            } else {
+                96
+            };
+            (dpi.max(96) as f32) / 96.0
+        };
+        let x = mi.rcMonitor.left as f32 / dpi_scale;
+        let y = mi.rcMonitor.top as f32 / dpi_scale;
+        let w = (mi.rcMonitor.right - mi.rcMonitor.left).max(640) as f32 / dpi_scale;
+        let h = ((mi.rcMonitor.bottom - mi.rcMonitor.top).max(480) as f32 - 1.0) / dpi_scale;
+        Some(([x, y], [w, h]))
+    }
+
+    pub fn taskbar_work_insets_px() -> (i32, i32, i32, i32) {
+        if let Some(mi) = primary_monitor_info() {
+            (
+                (mi.rcWork.left - mi.rcMonitor.left).max(0),
+                (mi.rcWork.top - mi.rcMonitor.top).max(0),
+                (mi.rcMonitor.right - mi.rcWork.right).max(0),
+                (mi.rcMonitor.bottom - mi.rcWork.bottom).max(0),
+            )
+        } else {
+            (0, 0, 0, 0)
         }
     }
 
@@ -987,6 +1038,8 @@ mod win_impl {
     pub fn play_memory_wav(_bytes: &'static [u8]) {}
     pub fn acquire_single_instance() -> bool { true }
     pub fn trim_working_set() {}
+    pub fn primary_monitor_overlay_bounds() -> Option<([f32; 2], [f32; 2])> { None }
+    pub fn taskbar_work_insets_px() -> (i32, i32, i32, i32) { (0, 0, 0, 0) }
     pub fn set_taskbar_visible(_visible: bool) {}
     pub fn desktop_in_front() -> bool { true }
     pub fn is_fullscreen_busy() -> bool { false }

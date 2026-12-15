@@ -1,10 +1,151 @@
 use crate::config::SurfaceStyle;
 use crate::xinput_pad::BatteryStatus;
-use eframe::egui::{
-    self, Color32, ColorImage, FontId, Pos2, Rect, Rounding, Stroke, TextureHandle,
-    TextureOptions, Vec2,
-};
+use eframe::egui::{self, Color32, ColorImage, FontId, Pos2, Rect, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
 use std::time::Instant;
+
+pub const HUB_GAMEPAD_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_gamepad.png");
+
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_01(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-6 {
+        1.0
+    } else if ax >= 3.0 {
+        0.0
+    } else {
+        let px = std::f32::consts::PI * x;
+        (3.0 * px.sin() * (px / 3.0).sin()) / (px * px)
+    }
+}
+
+/// Decodes an embedded RGBA PNG and resamples it in premultiplied linear-light space using
+/// Lanczos3 directly to the exact physical pixel size (`1:1`), eliminating OpenGL minification aliasing.
+pub fn load_embedded_png_icon_for_px(bytes: &[u8], target_px: u32) -> ColorImage {
+    let img = image::load_from_memory(bytes).expect("valid embedded hub icon PNG");
+    let src = img.to_rgba8();
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    let dst_sz = target_px.clamp(12, 128) as usize;
+    if sw == dst_sz && sh == dst_sz {
+        return ColorImage::from_rgba_unmultiplied([sw, sh], src.as_raw());
+    }
+
+    let raw = src.as_raw();
+    let mut lin = vec![[0.0_f32; 4]; sw * sh];
+    for (i, px) in raw.chunks_exact(4).enumerate() {
+        let a = f32::from(px[3]) / 255.0;
+        if a > 0.0 {
+            lin[i] = [
+                srgb_u8_to_linear(px[0]) * a,
+                srgb_u8_to_linear(px[1]) * a,
+                srgb_u8_to_linear(px[2]) * a,
+                a,
+            ];
+        }
+    }
+
+    let scale_x = sw as f32 / dst_sz as f32;
+    let scale_y = sh as f32 / dst_sz as f32;
+    let sup_x = 3.0 * scale_x.max(1.0);
+    let sup_y = 3.0 * scale_y.max(1.0);
+    let inv_kx = 1.0 / scale_x.max(1.0);
+    let inv_ky = 1.0 / scale_y.max(1.0);
+
+    let mut tmp = vec![[0.0_f32; 4]; dst_sz * sh];
+    for y in 0..sh {
+        let row = y * sw;
+        let out_row = y * dst_sz;
+        for dx in 0..dst_sz {
+            let cx = (dx as f32 + 0.5) * scale_x - 0.5;
+            let x0 = (cx - sup_x).floor().max(0.0) as usize;
+            let x1 = ((cx + sup_x).ceil() as isize).min(sw as isize - 1).max(0) as usize;
+            let mut acc = [0.0_f32; 4];
+            let mut wsum = 0.0_f32;
+            for sx in x0..=x1 {
+                let w = lanczos3((sx as f32 - cx) * inv_kx);
+                if w != 0.0 {
+                    let p = lin[row + sx];
+                    acc[0] += p[0] * w;
+                    acc[1] += p[1] * w;
+                    acc[2] += p[2] * w;
+                    acc[3] += p[3] * w;
+                    wsum += w;
+                }
+            }
+            if wsum > 1e-6 {
+                let inv = 1.0 / wsum;
+                tmp[out_row + dx] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+            }
+        }
+    }
+
+    let mut pixels = Vec::with_capacity(dst_sz * dst_sz);
+    for dy in 0..dst_sz {
+        let cy = (dy as f32 + 0.5) * scale_y - 0.5;
+        let y0 = (cy - sup_y).floor().max(0.0) as usize;
+        let y1 = ((cy + sup_y).ceil() as isize).min(sh as isize - 1).max(0) as usize;
+        for dx in 0..dst_sz {
+            let mut acc = [0.0_f32; 4];
+            let mut wsum = 0.0_f32;
+            for sy in y0..=y1 {
+                let w = lanczos3((sy as f32 - cy) * inv_ky);
+                if w != 0.0 {
+                    let p = tmp[sy * dst_sz + dx];
+                    acc[0] += p[0] * w;
+                    acc[1] += p[1] * w;
+                    acc[2] += p[2] * w;
+                    acc[3] += p[3] * w;
+                    wsum += w;
+                }
+            }
+            if wsum > 1e-6 {
+                let inv = 1.0 / wsum;
+                let lr = (acc[0] * inv).clamp(0.0, 1.0);
+                let lg = (acc[1] * inv).clamp(0.0, 1.0);
+                let lb = (acc[2] * inv).clamp(0.0, 1.0);
+                let a = (acc[3] * inv).clamp(0.0, 1.0);
+                let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                if a_u8 == 0 || a < 1e-4 {
+                    pixels.push(Color32::TRANSPARENT);
+                } else {
+                    let sr = linear_to_srgb_01(lr / a) * a;
+                    let sg = linear_to_srgb_01(lg / a) * a;
+                    let sb = linear_to_srgb_01(lb / a) * a;
+                    let r_u8 = (sr * 255.0).round().clamp(0.0, f32::from(a_u8)) as u8;
+                    let g_u8 = (sg * 255.0).round().clamp(0.0, f32::from(a_u8)) as u8;
+                    let b_u8 = (sb * 255.0).round().clamp(0.0, f32::from(a_u8)) as u8;
+                    pixels.push(Color32::from_rgba_premultiplied(r_u8, g_u8, b_u8, a_u8));
+                }
+            } else {
+                pixels.push(Color32::TRANSPARENT);
+            }
+        }
+    }
+    ColorImage {
+        size: [dst_sz, dst_sz],
+        pixels,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoticePhase {
@@ -19,9 +160,9 @@ pub struct ControllerNotice {
     battery: Option<BatteryStatus>,
     started_at: Instant,
     morph_started_at: Instant,
-    expand: f32,  // 1.0 = full toast, 0.0 = compact joystick badge
+    expand: f32, // 1.0 = full toast, 0.0 = compact joystick badge
     opacity: f32,
-    gamepad_tex: Option<TextureHandle>,
+    gamepad_tex: Option<(u32, TextureHandle)>,
 }
 
 impl Default for ControllerNotice {
@@ -71,7 +212,6 @@ impl ControllerNotice {
         if self.phase == NoticePhase::Hidden {
             return;
         }
-
         let elapsed = self.started_at.elapsed().as_secs_f32();
         match self.phase {
             NoticePhase::Expanded => {
@@ -104,13 +244,15 @@ impl ControllerNotice {
             NoticePhase::Hidden => return,
         }
 
-        if self.gamepad_tex.is_none() {
-            let img = render_gamepad_icon_sdf();
-            self.gamepad_tex = Some(ctx.load_texture(
-                "koko_notice_gamepad_sdf",
+        let target_px = (20.0 * ctx.pixels_per_point().max(1.0)).round().clamp(12.0, 128.0) as u32;
+        if self.gamepad_tex.as_ref().is_none_or(|(px, _)| *px != target_px) {
+            let img = load_embedded_png_icon_for_px(HUB_GAMEPAD_PNG, target_px);
+            let tex = ctx.load_texture(
+                format!("koko_notice_gamepad_{target_px}"),
                 img,
                 TextureOptions::LINEAR,
-            ));
+            );
+            self.gamepad_tex = Some((target_px, tex));
         }
 
         let batt_label = self.effective_battery_label(show_battery, show_usb);
@@ -134,7 +276,6 @@ impl ControllerNotice {
             egui::Order::Foreground,
             egui::Id::new("koko_controller_notice"),
         ));
-
         let a_f = self.opacity.clamp(0.0, 1.0);
         let premul = |r: u8, g: u8, b: u8, alpha: u8| -> Color32 {
             let s = f32::from(alpha) / 255.0;
@@ -146,7 +287,6 @@ impl ControllerNotice {
             )
         };
         let a = (a_f * 255.0) as u8;
-
         let (fill_col, border_col, rounding) = match surface_style {
             SurfaceStyle::FrostedAcrylic => (
                 premul(14, 17, 24, ((140.0 + 70.0 * clarity) * a_f) as u8),
@@ -159,24 +299,38 @@ impl ControllerNotice {
                 Rounding::same(8.0),
             ),
         };
-
         painter.rect(rect, rounding, fill_col, Stroke::new(1.0_f32, border_col));
-
         if surface_style == SurfaceStyle::SolidMatte {
             let bar = Rect::from_min_size(
                 Pos2::new(rect.min.x + 2.0, rect.min.y + 7.0),
                 Vec2::new(2.5, rect.height() - 14.0),
             );
-            painter.rect_filled(bar, Rounding::same(1.25), premul(accent.r(), accent.g(), accent.b(), a));
+            painter.rect_filled(
+                bar,
+                Rounding::same(1.25),
+                premul(accent.r(), accent.g(), accent.b(), a),
+            );
         }
 
-        // Sculpted SDF gamepad icon
-        let gx = rect.min.x + 11.0 + 2.0 * self.expand + if surface_style == SurfaceStyle::SolidMatte { 2.0 } else { 0.0 };
+        // Minimalist gamepad icon
+        let gx = rect.min.x
+            + 11.0
+            + 2.0 * self.expand
+            + if surface_style == SurfaceStyle::SolidMatte {
+                2.0
+            } else {
+                0.0
+            };
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let side_px = (20.0 * ppp).round().clamp(12.0, 128.0) / ppp;
         let icon_rect = Rect::from_min_size(
-            Pos2::new(gx, rect.center().y - 10.0),
-            Vec2::splat(20.0),
+            Pos2::new(
+                (gx * ppp).round() / ppp,
+                ((rect.center().y - side_px * 0.5) * ppp).round() / ppp,
+            ),
+            Vec2::splat(side_px),
         );
-        if let Some(tex) = &self.gamepad_tex {
+        if let Some((_, tex)) = &self.gamepad_tex {
             painter.image(
                 tex.id(),
                 icon_rect,
@@ -186,7 +340,8 @@ impl ControllerNotice {
         }
 
         // Active green indicator dot
-        let dot_alpha = ((1.0 - self.expand * 0.65).clamp(0.0, 1.0) * self.opacity * 245.0) as u8;
+        let dot_alpha =
+            ((1.0 - self.expand * 0.65).clamp(0.0, 1.0) * self.opacity * 245.0) as u8;
         if dot_alpha > 4 {
             painter.circle_filled(
                 Pos2::new(icon_rect.max.x - 1.5, icon_rect.max.y - 2.5),
@@ -196,7 +351,8 @@ impl ControllerNotice {
         }
 
         // Expanded label fading smoothly during morph
-        let text_alpha = (((self.expand - 0.22) / 0.78).clamp(0.0, 1.0) * self.opacity * 245.0) as u8;
+        let text_alpha =
+            (((self.expand - 0.22) / 0.78).clamp(0.0, 1.0) * self.opacity * 245.0) as u8;
         if text_alpha > 4 {
             painter.text(
                 Pos2::new(rect.min.x + 40.0, rect.center().y),
@@ -245,107 +401,4 @@ impl ControllerNotice {
         };
         Some((format!("{pct}%"), col))
     }
-}
-
-/// High-craft 4x4-supersampled modern ergonomic gamepad icon (shared by Hub Center & Controller Notice).
-pub fn render_gamepad_icon_sdf() -> ColorImage {
-    const SZ: usize = 96;
-    const SS: usize = 4;
-
-    fn smin(a: f32, b: f32, k: f32) -> f32 {
-        let h = (k - (a - b).abs()).max(0.0) / k;
-        a.min(b) - h * h * k * 0.25
-    }
-
-    fn smax(a: f32, b: f32, k: f32) -> f32 {
-        -smin(-a, -b, k)
-    }
-
-    fn sd_circle(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
-        (px - cx).hypot(py - cy) - r
-    }
-
-    fn sd_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
-        let pax = px - ax;
-        let pay = py - ay;
-        let bax = bx - ax;
-        let bay = by - ay;
-        let denom = (bax * bax + bay * bay).max(1e-6);
-        let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
-        (pax - bax * h).hypot(pay - bay * h) - r
-    }
-
-    fn sd_rbox(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-        let qx = (px - cx).abs() - hx + r;
-        let qy = (py - cy).abs() - hy + r;
-        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
-    }
-
-    fn cov(d: f32) -> f32 {
-        ((-d / 0.022) + 0.5).clamp(0.0, 1.0)
-    }
-
-    let mut rgba = Vec::with_capacity(SZ * SZ * 4);
-    for py_i in 0..SZ {
-        for px_i in 0..SZ {
-            let mut sum = [0.0_f32; 4];
-            for sy in 0..SS {
-                let y = ((py_i as f32 + (sy as f32 + 0.5) / SS as f32) / SZ as f32) * 2.0 - 1.0;
-                for sx in 0..SS {
-                    let x = ((px_i as f32 + (sx as f32 + 0.5) / SS as f32) / SZ as f32) * 2.0 - 1.0;
-
-                    let gy = y - 0.03;
-                    // Xbox / Steam-style solid sculpted gamepad silhouette
-                    let d_shoulders = sd_capsule(x, gy, -0.35, -0.22, 0.35, -0.22, 0.24);
-                    let d_bridge = sd_rbox(x, gy, 0.0, -0.06, 0.38, 0.18, 0.12);
-                    let d_lgrip = sd_capsule(x, gy, -0.39, -0.14, -0.60, 0.38, 0.185);
-                    let d_rgrip = sd_capsule(x, gy, 0.39, -0.14, 0.60, 0.38, 0.185);
-                    let d_raw = smin(
-                        smin(d_shoulders, d_bridge, 0.09),
-                        d_lgrip.min(d_rgrip),
-                        0.10,
-                    );
-                    let d_arch = sd_circle(x, gy, 0.0, 0.52, 0.38);
-                    let d_body = smax(d_raw, -d_arch, 0.07);
-
-                    // Generous negative-space cutouts that read cleanly at 20x20px
-                    // Left D-pad cross
-                    let d_dh = sd_capsule(x, gy, -0.46, -0.08, -0.22, -0.08, 0.042);
-                    let d_dv = sd_capsule(x, gy, -0.34, -0.20, -0.34, 0.04, 0.042);
-                    let d_dpad = d_dh.min(d_dv);
-
-                    // Right ABXY 4-button diamond (well-separated crisp dots)
-                    let cx = 0.35_f32;
-                    let cy = -0.08_f32;
-                    let sp = 0.125_f32;
-                    let br = 0.048_f32;
-                    let d_b1 = sd_circle(x, gy, cx, cy - sp, br);
-                    let d_b2 = sd_circle(x, gy, cx, cy + sp, br);
-                    let d_b3 = sd_circle(x, gy, cx - sp, cy, br);
-                    let d_b4 = sd_circle(x, gy, cx + sp, cy, br);
-                    let d_btns = d_b1.min(d_b2).min(d_b3).min(d_b4);
-
-                    // Subtle top Xbox/Steam guide dot
-                    let d_guide = sd_circle(x, gy, 0.0, -0.22, 0.044);
-                    let d_cutouts = d_dpad.min(d_btns).min(d_guide);
-                    let d_final = d_body.max(-d_cutouts);
-                    let alpha = cov(d_final);
-                    sum[0] += alpha;
-                    sum[1] += alpha;
-                    sum[2] += alpha;
-                    sum[3] += alpha;
-                }
-            }
-            let inv_n = 1.0 / ((SS * SS) as f32);
-            let avg_a = sum[3] * inv_n;
-            let a_u8 = (avg_a.clamp(0.0, 1.0) * 255.0).round() as u8;
-            if a_u8 > 0 {
-                rgba.extend_from_slice(&[255, 255, 255, a_u8]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
-        }
-    }
-
-    ColorImage::from_rgba_unmultiplied([SZ, SZ], &rgba)
 }
