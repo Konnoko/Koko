@@ -15,9 +15,9 @@ use crate::media::{read_system_media, send_media_command, MediaCommand, MediaInf
 use crate::steam::fetch_steam_cover;
 use crate::weather::{fetch_weather, WeatherData, WeatherIconKind};
 use crate::windows_api::{
-    current_windows_wallpaper_path, desktop_in_front, extract_file_icon_rgba, is_fullscreen_busy,
-    is_taskbar_autohide, is_windows_dark_theme, launch_target, set_taskbar_visible,
-    taskbar_work_insets_px, trim_working_set,
+    apply_rounded_corners_by_title, current_windows_wallpaper_path, desktop_in_front,
+    extract_file_icon_rgba, is_fullscreen_busy, is_taskbar_autohide, is_windows_dark_theme,
+    launch_target, set_taskbar_visible, taskbar_work_insets_px, trim_working_set,
 };
 use crate::xinput_pad::{
     BatteryStatus, XboxPad, PAD_A, PAD_B, PAD_DIRECTIONS, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_UP,
@@ -39,7 +39,7 @@ use eframe::egui::{
 };
 use onboarding::{OnboardingAction, OnboardingWizard};
 use settings::{BackgroundJobResult, EditTileModal, OpaqueSettingsState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -54,7 +54,9 @@ enum FocusSection {
 
 #[derive(Clone)]
 struct AppIconEntry {
+    rest_tex: TextureHandle,
     tex: TextureHandle,
+    rest_px: u32,
     bg: Color32,
     full_bleed: bool,
 }
@@ -62,6 +64,7 @@ struct AppIconEntry {
 #[derive(Clone)]
 struct DragReorderState {
     section: FocusSection,
+    src_row: u8,
     src_idx: usize,
     name: String,
     path: String,
@@ -69,12 +72,89 @@ struct DragReorderState {
     ghost_app: Option<AppIconEntry>,
     grab_offset: Vec2,
     card_size: Vec2,
+    hover_target_row: u8,
     hover_target_idx: Option<usize>,
+}
+
+struct DeferredGameTilePaint {
+    idx: usize,
+    name: String,
+    icon: String,
+    draw_rect: Rect,
+    round: f32,
+    game_alpha: f32,
+    hov_t: f32,
+    focused: bool,
+    pad_grabbed: bool,
+    is_dragged_src: bool,
+    near_view: bool,
+    zoom_ratio: f32,
+}
+
+#[derive(Clone, Copy)]
+struct HorizontalFade {
+    clip_min_x: f32,
+    clip_max_x: f32,
+    left_end: f32,
+    right_start: f32,
+    left_strength: f32,
+    right_strength: f32,
+}
+
+impl HorizontalFade {
+    fn from_strip(strip_rect: Rect, scroll_x: f32, max_scroll: f32, fade_w: f32) -> Self {
+        let w = fade_w.min(strip_rect.width() * 0.25).max(1.0);
+        let ramp = 52.0_f32;
+        let left_strength = if max_scroll > 1.0 {
+            (scroll_x / ramp).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let right_strength = if max_scroll > 1.0 {
+            ((max_scroll - scroll_x) / ramp).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            clip_min_x: strip_rect.min.x,
+            clip_max_x: strip_rect.max.x,
+            left_end: strip_rect.min.x + w,
+            right_start: strip_rect.max.x - w,
+            left_strength,
+            right_strength,
+        }
+    }
+
+    fn alpha_at(&self, x: f32) -> f32 {
+        if x <= self.clip_min_x || x >= self.clip_max_x {
+            return 0.0;
+        }
+        let mut a = 1.0_f32;
+        if self.left_strength > 0.001 && x < self.left_end {
+            let t = ((x - self.clip_min_x) / (self.left_end - self.clip_min_x).max(1.0))
+                .clamp(0.0, 1.0);
+            let edge_a = t * t * (3.0 - 2.0 * t);
+            a = a.min(1.0 - self.left_strength * (1.0 - edge_a));
+        }
+        if self.right_strength > 0.001 && x > self.right_start {
+            let t = ((self.clip_max_x - x) / (self.clip_max_x - self.right_start).max(1.0))
+                .clamp(0.0, 1.0);
+            let edge_a = t * t * (3.0 - 2.0 * t);
+            a = a.min(1.0 - self.right_strength * (1.0 - edge_a));
+        }
+        a
+    }
+
+    fn is_clear(&self, min_x: f32, max_x: f32) -> bool {
+        (self.left_strength <= 0.001 || min_x >= self.left_end)
+            && (self.right_strength <= 0.001 || max_x <= self.right_start)
+    }
 }
 
 struct PadSnapshot {
     connected: bool,
     buttons: u16,
+    pressed_edges: u16,
     battery: Option<BatteryStatus>,
 }
 
@@ -98,22 +178,30 @@ pub struct KokoApp {
     app_icons: HashMap<String, Option<AppIconEntry>>,
     last_icon_style_key: String,
 
-    // Drag-to-reorder & kinetic scroll tracking
+    // Drag-to-reorder, reveal animations & kinetic scroll tracking
     drag_state: Option<DragReorderState>,
-    prev_app_slots: Vec<(usize, Rect)>,
+    prev_app_slots: Vec<(usize, u8, usize, Rect)>,
     prev_game_slots: Vec<(usize, Rect)>,
-    cur_app_slots: Vec<(usize, Rect)>,
+    cur_app_slots: Vec<(usize, u8, usize, Rect)>,
     cur_game_slots: Vec<(usize, Rect)>,
+    app_row_rects: [Rect; 2],
+    app_row_origins: [Pos2; 2],
+    app_slot_step_x: f32,
     app_visual_offsets: HashMap<String, Vec2>,
     game_visual_offsets: HashMap<String, Vec2>,
-    apps_scroll_x: f32,
-    apps_scroll_target: f32,
-    apps_scroll_animating: bool,
+    prev_visible_game_keys: HashSet<String>,
+    game_reveal_anims: HashMap<String, (Instant, f32)>,
+    games_reveal_seeded: bool,
+    apps_scroll_x: [f32; 2],
+    apps_scroll_target: [f32; 2],
+    apps_scroll_max: [f32; 2],
+    apps_scroll_animating: [bool; 2],
+    apps_scroll_apply: [bool; 2],
     games_scroll_pos: f32,
     games_scroll_target: f32,
+    games_scroll_max: f32,
     games_scroll_animating: bool,
-    games_scroll_was_grid: bool,
-    last_cols_per_row: usize,
+    games_scroll_apply: bool,
 
     // Weather
     weather: Option<WeatherData>,
@@ -150,11 +238,14 @@ pub struct KokoApp {
     pad_rx: Receiver<PadSnapshot>,
     pad_enabled_flag: Arc<AtomicBool>,
     pad_connected: bool,
-    pad_prev_buttons: u16,
     pad_buttons: u16,
+    pad_pending_edges: VecDeque<u16>,
     pad_battery: Option<BatteryStatus>,
     notice: ControllerNotice,
     pad_focus: Option<(FocusSection, usize)>,
+    pad_reordering: bool,
+    pad_a_hold_start: Option<Instant>,
+    pad_a_consumed: bool,
     pad_scroll_pending: bool,
     pad_preview_until: Option<Instant>,
     last_pad_repeat: Instant,
@@ -171,6 +262,10 @@ pub struct KokoApp {
     sleep_wake_thread: Thread,
     sleeping: bool,
     modal_on_top: bool,
+    settings_vp_open: bool,
+    settings_vp_size: Vec2,
+    settings_vp_title: &'static str,
+    settings_vp_dwm_applied: bool,
     onboarding: Option<OnboardingWizard>,
 }
 
@@ -215,16 +310,24 @@ impl KokoApp {
             prev_game_slots: Vec::new(),
             cur_app_slots: Vec::new(),
             cur_game_slots: Vec::new(),
+            app_row_rects: [Rect::NOTHING, Rect::NOTHING],
+            app_row_origins: [Pos2::ZERO, Pos2::ZERO],
+            app_slot_step_x: 90.0,
             app_visual_offsets: HashMap::new(),
             game_visual_offsets: HashMap::new(),
-            apps_scroll_x: 0.0,
-            apps_scroll_target: 0.0,
-            apps_scroll_animating: false,
+            prev_visible_game_keys: HashSet::new(),
+            game_reveal_anims: HashMap::new(),
+            games_reveal_seeded: false,
+            apps_scroll_x: [0.0, 0.0],
+            apps_scroll_target: [0.0, 0.0],
+            apps_scroll_max: [0.0, 0.0],
+            apps_scroll_animating: [false, false],
+            apps_scroll_apply: [false, false],
             games_scroll_pos: 0.0,
             games_scroll_target: 0.0,
+            games_scroll_max: 0.0,
             games_scroll_animating: false,
-            games_scroll_was_grid: false,
-            last_cols_per_row: 1,
+            games_scroll_apply: false,
             weather: None,
             weather_rx: None,
             last_weather_fetch: Instant::now() - Duration::from_secs(3600),
@@ -251,11 +354,14 @@ impl KokoApp {
             pad_rx,
             pad_enabled_flag,
             pad_connected: false,
-            pad_prev_buttons: 0,
             pad_buttons: 0,
+            pad_pending_edges: VecDeque::new(),
             pad_battery: None,
             notice: ControllerNotice::default(),
             pad_focus: None,
+            pad_reordering: false,
+            pad_a_hold_start: None,
+            pad_a_consumed: false,
             pad_scroll_pending: false,
             pad_preview_until: None,
             last_pad_repeat: Instant::now(),
@@ -272,6 +378,10 @@ impl KokoApp {
             sleep_wake_thread,
             sleeping: false,
             modal_on_top: false,
+            settings_vp_open: false,
+            settings_vp_size: Vec2::ZERO,
+            settings_vp_title: "",
+            settings_vp_dwm_applied: false,
             onboarding,
         };
         app.trigger_weather_fetch();
@@ -349,11 +459,15 @@ impl KokoApp {
         }
 
         let card_side = f32::from(self.config.settings.app_icon_size) + 28.0;
+        let hover_side = card_side + f32::from(self.config.settings.app_hover_zoom);
+        let glass_mode = self.config.settings.app_icon_glass_bg;
         let ppp = ctx.pixels_per_point().max(1.0);
-        let full_px = ((card_side + f32::from(self.config.settings.app_hover_zoom)) * ppp)
-            .round()
-            .clamp(64.0, 256.0) as u32;
-        let cache_key = format!("{}|{}|{}", item.icon, item.path, full_px);
+        let rest_card_px = (card_side * ppp).round().clamp(32.0, 256.0) as u32;
+        let hover_card_px = (hover_side * ppp).round().clamp(32.0, 256.0) as u32;
+        let cache_key = format!(
+            "{}|{}|{}|{}|{}",
+            item.icon, item.path, rest_card_px, hover_card_px, glass_mode as u8
+        );
         if let Some(cached) = self.app_icons.get(&cache_key) {
             return cached.clone();
         }
@@ -380,38 +494,60 @@ impl KokoApp {
             let full_bleed = is_full_bleed_icon(&pixels, w, h);
             let bg = dominant_card_color(&pixels);
 
-            // Pre-downsample with Lanczos3 to match physical display pixels so GL_LINEAR has zero stair-stepping
-            let target_px = if full_bleed {
-                full_px
+            let inner_ratio = if glass_mode {
+                if full_bleed { 0.78 } else { 0.82 }
+            } else if full_bleed {
+                1.0
             } else {
-                ((card_side * 0.84 + f32::from(self.config.settings.app_hover_zoom)) * ppp)
-                    .round()
-                    .clamp(56.0, 224.0) as u32
+                0.84
             };
-            let (tex_w, tex_h, tex_pixels) = if (w > target_px + 4 || h > target_px + 4)
-                && w > 0
-                && h > 0
-            {
-                if let Some(src_img) = image::RgbaImage::from_raw(w, h, pixels.clone()) {
-                    let down = image::imageops::resize(
-                        &src_img,
-                        target_px,
-                        target_px,
-                        image::imageops::FilterType::Lanczos3,
-                    );
-                    (down.width(), down.height(), down.into_raw())
-                } else {
-                    (w, h, pixels)
+            let rest_px = ((card_side * inner_ratio) * ppp)
+                .round()
+                .clamp(24.0, 256.0) as u32;
+            let hover_px = ((hover_side * inner_ratio) * ppp)
+                .round()
+                .clamp(rest_px as f32, 256.0) as u32;
+
+            let make_resized = |target_px: u32, src_w: u32, src_h: u32, src: &[u8]| {
+                if src_w > 0 && src_h > 0 && (src_w > target_px || src_h > target_px) {
+                    if let Some(src_img) = image::RgbaImage::from_raw(src_w, src_h, src.to_vec()) {
+                        let down = image::imageops::resize(
+                            &src_img,
+                            target_px,
+                            target_px,
+                            image::imageops::FilterType::Lanczos3,
+                        );
+                        return (down.width(), down.height(), down.into_raw());
+                    }
                 }
-            } else {
-                (w, h, pixels)
+                (src_w, src_h, src.to_vec())
             };
 
-            let ci =
-                ColorImage::from_rgba_unmultiplied([tex_w as usize, tex_h as usize], &tex_pixels);
-            let tex = ctx.load_texture(format!("app_icon::{cache_key}"), ci, TextureOptions::LINEAR);
+            let (rw, rh, rest_pixels) = make_resized(rest_px, w, h, &pixels);
+            let rest_ci = ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &rest_pixels);
+            let rest_tex = ctx.load_texture(
+                format!("app_icon_rest::{cache_key}"),
+                rest_ci,
+                TextureOptions::LINEAR,
+            );
+
+            let tex = if hover_px == rest_px {
+                rest_tex.clone()
+            } else {
+                let (hw, hh, hover_pixels) = make_resized(hover_px, w, h, &pixels);
+                let hover_ci =
+                    ColorImage::from_rgba_unmultiplied([hw as usize, hh as usize], &hover_pixels);
+                ctx.load_texture(
+                    format!("app_icon_hover::{cache_key}"),
+                    hover_ci,
+                    TextureOptions::LINEAR,
+                )
+            };
+
             AppIconEntry {
+                rest_tex,
                 tex,
+                rest_px,
                 bg,
                 full_bleed,
             }
@@ -448,20 +584,8 @@ impl KokoApp {
         if let Some(old_pos) = old_idx {
             if old_pos > 0 {
                 let cover_w = f32::from(self.config.settings.game_cover_width);
-                let cover_h = cover_w * 0.5;
                 let gap = 24.0_f32;
-                let cols = self.last_cols_per_row.max(1);
-                let is_grid = self.config.settings.game_grid_rows > 1;
-
-                let calc_pos = |idx: usize| -> Vec2 {
-                    if is_grid {
-                        let c = (idx % cols) as f32;
-                        let r = (idx / cols) as f32;
-                        Vec2::new(c * (cover_w + gap), r * (cover_h + 36.0))
-                    } else {
-                        Vec2::new(idx as f32 * (cover_w + gap), 0.0)
-                    }
-                };
+                let calc_pos = |idx: usize| -> Vec2 { Vec2::new(idx as f32 * (cover_w + gap), 0.0) };
 
                 let from_pos = calc_pos(old_pos);
                 let to_pos = calc_pos(0);
@@ -478,6 +602,7 @@ impl KokoApp {
                 // Smoothly glide camera/scroll to the hero slot without snapping
                 self.games_scroll_target = 0.0;
                 self.games_scroll_animating = true;
+                self.games_scroll_apply = true;
             }
         }
     }
@@ -514,6 +639,67 @@ impl KokoApp {
             list.insert(insert_at, item);
             let _ = self.config.save(&self.paths.config_file);
         }
+    }
+
+    fn reorder_app_item(
+        &mut self,
+        src_name: &str,
+        src_path: &str,
+        target_row: u8,
+        target_row_idx: usize,
+    ) {
+        let two_rows = self.config.settings.app_two_rows;
+        let row_norm = target_row.min(1);
+        let Some(src_real) = self
+            .config
+            .apps
+            .iter()
+            .position(|x| !x.hidden && x.name == src_name && x.path == src_path)
+        else {
+            return;
+        };
+
+        let mut item = self.config.apps.remove(src_real);
+        if two_rows {
+            item.row = row_norm;
+        }
+        let matching_indices: Vec<usize> = self
+            .config
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| !x.hidden && (!two_rows || x.row.min(1) == row_norm))
+            .map(|(i, _)| i)
+            .collect();
+
+        let insert_at = if matching_indices.is_empty() {
+            self.config.apps.len()
+        } else if target_row_idx < matching_indices.len() {
+            matching_indices[target_row_idx]
+        } else {
+            (matching_indices[matching_indices.len() - 1] + 1).min(self.config.apps.len())
+        };
+        self.config.apps.insert(insert_at, item);
+        let _ = self.config.save(&self.paths.config_file);
+    }
+
+    fn apps_for_row_indexed(&self, row: u8) -> Vec<(usize, TileItem)> {
+        let two_rows = self.config.settings.app_two_rows;
+        let row_norm = row.min(1);
+        self.config
+            .apps
+            .iter()
+            .filter(|a| !a.hidden)
+            .enumerate()
+            .filter(|(_, a)| {
+                if !two_rows {
+                    row_norm == 0
+                } else {
+                    a.row.min(1) == row_norm
+                }
+            })
+            .map(|(gi, a)| (gi, a.clone()))
+            .collect()
     }
 
     fn poll_background_services(&mut self, ctx: &egui::Context) {
@@ -668,24 +854,28 @@ impl KokoApp {
             .store(self.config.settings.controller_enabled, Ordering::Relaxed);
         if !self.config.settings.controller_enabled {
             self.pad_connected = false;
-            self.pad_prev_buttons = 0;
             self.pad_buttons = 0;
+            self.pad_pending_edges.clear();
             self.pad_battery = None;
             self.pad_focus = None;
+            self.pad_reordering = false;
+            self.pad_a_hold_start = None;
+            self.pad_a_consumed = false;
             self.notice.hide();
             return;
         }
 
-        let mut got_snapshot = false;
         while let Ok(snap) = self.pad_rx.try_recv() {
-            got_snapshot = true;
             if !snap.connected {
                 if self.pad_connected {
                     self.pad_connected = false;
-                    self.pad_prev_buttons = 0;
                     self.pad_buttons = 0;
+                    self.pad_pending_edges.clear();
                     self.pad_battery = None;
                     self.pad_focus = None;
+                    self.pad_reordering = false;
+                    self.pad_a_hold_start = None;
+                    self.pad_a_consumed = false;
                     self.pad_scroll_pending = false;
                     self.notice.hide();
                 }
@@ -709,6 +899,9 @@ impl KokoApp {
                 self.notice.update_battery(snap.battery.clone());
             }
             self.pad_buttons = snap.buttons;
+            if snap.pressed_edges != 0 && self.pad_pending_edges.len() < 8 {
+                self.pad_pending_edges.push_back(snap.pressed_edges);
+            }
         }
 
         if !self.pad_connected {
@@ -716,40 +909,35 @@ impl KokoApp {
         }
 
         if !desktop_in_front()
+            || self.onboarding.is_some()
             || self.settings_ui.open
             || self.settings_ui.edit_modal.is_some()
+            || self.settings_ui.picker_modal.is_some()
             || self.settings_ui.add_choice_open
         {
-            self.pad_prev_buttons = self.pad_buttons;
+            self.pad_pending_edges.clear();
+            self.pad_reordering = false;
+            self.pad_a_hold_start = None;
+            self.pad_a_consumed = false;
             return;
         }
 
-        if !got_snapshot && (self.pad_buttons & PAD_DIRECTIONS) == 0 {
-            return;
-        }
-
+        let pressed = self.pad_pending_edges.pop_front().unwrap_or(0);
         let buttons = self.pad_buttons;
-        let pressed = buttons & !self.pad_prev_buttons;
-        self.pad_prev_buttons = buttons;
-
-        let dir_pressed = pressed & PAD_DIRECTIONS;
-        let dir_held = buttons & PAD_DIRECTIONS;
+        let a_down = (buttons & PAD_A) != 0;
         let now = Instant::now();
 
-        // 145ms edge debounce blocks mechanical D-pad bounce; 420ms hold before auto-repeat ensures 1 press = 1 step
-        let dir = if dir_pressed != 0 {
-            if self.last_pad_step.elapsed() >= Duration::from_millis(145) {
-                self.last_pad_repeat = now + Duration::from_millis(420);
-                self.last_pad_step = now;
-                dir_pressed
-            } else {
-                0
-            }
+        let dir_edge = single_pad_dir(pressed & PAD_DIRECTIONS);
+        let dir_held = single_pad_dir(buttons & PAD_DIRECTIONS);
+        let dir = if dir_edge != 0 {
+            self.last_pad_repeat = now + Duration::from_millis(380);
+            self.last_pad_step = now;
+            dir_edge
         } else if dir_held != 0
             && now >= self.last_pad_repeat
             && self.last_pad_step.elapsed() >= Duration::from_millis(145)
         {
-            self.last_pad_repeat = now + Duration::from_millis(150);
+            self.last_pad_repeat = now + Duration::from_millis(145);
             self.last_pad_step = now;
             dir_held
         } else {
@@ -757,10 +945,31 @@ impl KokoApp {
         };
 
         if (pressed & PAD_B) != 0 {
-            self.pad_focus = None;
+            if self.pad_reordering {
+                self.pad_reordering = false;
+                self.pad_a_hold_start = None;
+                self.pad_a_consumed = true;
+            } else {
+                self.pad_focus = None;
+                self.pad_a_hold_start = None;
+                self.pad_a_consumed = false;
+            }
             ctx.request_repaint();
-        } else if (pressed & PAD_A) != 0 {
-            if let Some((sec, idx)) = self.pad_focus {
+            return;
+        }
+
+        if (pressed & PAD_A) != 0 {
+            if self.pad_focus.is_none() {
+                self.move_pad_focus(PAD_RIGHT);
+                self.pad_a_consumed = true;
+                self.pad_a_hold_start = None;
+                ctx.request_repaint();
+            } else if matches!(self.pad_focus, Some((FocusSection::Games, _)))
+                && self.config.settings.controller_reorder_enabled
+            {
+                self.pad_a_hold_start = Some(now);
+                self.pad_a_consumed = false;
+            } else if let Some((sec, idx)) = self.pad_focus {
                 let target = match sec {
                     FocusSection::Apps => self.visible_apps().get(idx).cloned(),
                     FocusSection::Games => self.visible_games().get(idx).cloned(),
@@ -774,21 +983,122 @@ impl KokoApp {
                     }
                     ctx.request_repaint();
                 }
-            } else {
-                self.move_pad_focus(PAD_RIGHT);
+                self.pad_a_consumed = true;
+                self.pad_a_hold_start = None;
+            }
+        }
+
+        if a_down {
+            if !self.pad_reordering
+                && !self.pad_a_consumed
+                && self.config.settings.controller_reorder_enabled
+                && matches!(self.pad_focus, Some((FocusSection::Games, _)))
+                && self
+                    .pad_a_hold_start
+                    .is_some_and(|t0| t0.elapsed() >= Duration::from_millis(280))
+            {
+                self.pad_reordering = true;
+                self.pad_a_consumed = true;
+                self.pad_scroll_pending = true;
+                if self.config.settings.controller_sound_enabled {
+                    play_sound(SoundKind::GameMove);
+                }
                 ctx.request_repaint();
             }
-        } else if dir != 0 {
-            self.move_pad_focus(dir);
+        } else {
+            if self.pad_reordering {
+                self.pad_reordering = false;
+                self.pad_a_hold_start = None;
+                self.pad_a_consumed = false;
+                let _ = self.config.save(&self.paths.config_file);
+                ctx.request_repaint();
+            } else if self.pad_a_hold_start.take().is_some() {
+                if !self.pad_a_consumed {
+                    if let Some((FocusSection::Games, idx)) = self.pad_focus {
+                        if let Some(tile) = self.visible_games().get(idx).cloned() {
+                            let _ = launch_target(&tile.path);
+                            self.mark_game_launched(&tile.name, &tile.path);
+                            self.pad_focus = Some((FocusSection::Games, 0));
+                            self.pad_scroll_pending = true;
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                self.pad_a_consumed = false;
+            } else {
+                self.pad_a_consumed = false;
+            }
+        }
+
+        if dir != 0 {
+            if self.pad_reordering {
+                self.move_pad_reordered_game(dir);
+            } else {
+                self.move_pad_focus(dir);
+            }
+            ctx.request_repaint();
+        }
+        if !self.pad_pending_edges.is_empty() {
             ctx.request_repaint();
         }
     }
 
+    fn move_pad_reordered_game(&mut self, dir: u16) {
+        let Some((FocusSection::Games, idx)) = self.pad_focus else {
+            return;
+        };
+        let vis = self.visible_games();
+        let game_count = vis.len();
+        if idx >= game_count || game_count <= 1 {
+            return;
+        }
+        let target_idx = if (dir & PAD_LEFT) != 0 && idx > 0 {
+            idx - 1
+        } else if (dir & PAD_RIGHT) != 0 && idx + 1 < game_count {
+            idx + 1
+        } else {
+            idx
+        };
+
+        if target_idx == idx {
+            return;
+        }
+
+        let moved = &vis[idx];
+        let prev_slots = self.prev_game_slots.clone();
+        let old_offsets = self.game_visual_offsets.clone();
+        self.reorder_visible_item(FocusSection::Games, &moved.name, &moved.path, target_idx);
+        let new_list = self.visible_games();
+        for (new_idx, item) in new_list.iter().enumerate() {
+            let Some((_, new_slot)) = prev_slots.iter().find(|(i, _)| *i == new_idx) else {
+                continue;
+            };
+            if let Some(old_idx) = vis
+                .iter()
+                .position(|x| x.name == item.name && x.path == item.path)
+            {
+                if let Some((_, old_slot)) = prev_slots.iter().find(|(i, _)| *i == old_idx) {
+                    let key = format!("{}|{}", item.name, item.path);
+                    let cur_off = old_offsets.get(&key).copied().unwrap_or(Vec2::ZERO);
+                    self.game_visual_offsets
+                        .insert(key, (old_slot.min + cur_off) - new_slot.min);
+                }
+            }
+        }
+        self.pad_focus = Some((FocusSection::Games, target_idx));
+        self.games_scroll_animating = false;
+        self.games_scroll_apply = false;
+        self.pad_scroll_pending = true;
+        if self.config.settings.controller_sound_enabled {
+            play_sound(SoundKind::GameMove);
+        }
+    }
+
     fn move_pad_focus(&mut self, dir: u16) {
-        let app_count = self.visible_apps().len();
+        let row0 = self.apps_for_row_indexed(0);
+        let row1 = self.apps_for_row_indexed(1);
         let game_count = self.visible_games().len();
-        let cols = self.last_cols_per_row.max(1);
-        let is_single_row_games = self.config.settings.game_grid_rows == 1;
+        let two_rows = self.config.settings.app_two_rows;
 
         if self.pad_focus.is_none() {
             if game_count > 0 {
@@ -797,12 +1107,16 @@ impl KokoApp {
                 if self.config.settings.controller_sound_enabled {
                     play_sound(SoundKind::GameMove);
                 }
-            } else if app_count > 0 && !self.config.settings.hide_applications {
-                self.pad_focus = Some((FocusSection::Apps, 0));
-                self.pad_scroll_pending = true;
+            } else if !self.config.settings.hide_applications {
+                if let Some((gi, _)) = row0.first().or_else(|| row1.first()) {
+                    self.pad_focus = Some((FocusSection::Apps, *gi));
+                    self.pad_scroll_pending = true;
+                }
             }
             self.games_scroll_animating = false;
-            self.apps_scroll_animating = false;
+            self.games_scroll_apply = false;
+            self.apps_scroll_animating = [false, false];
+            self.apps_scroll_apply = [false, false];
             return;
         }
 
@@ -814,33 +1128,51 @@ impl KokoApp {
                     self.pad_focus = Some((FocusSection::Games, idx - 1));
                 } else if (dir & PAD_RIGHT) != 0 && idx + 1 < game_count {
                     self.pad_focus = Some((FocusSection::Games, idx + 1));
-                } else if (dir & PAD_UP) != 0 {
-                    if !is_single_row_games && idx >= cols {
-                        self.pad_focus = Some((FocusSection::Games, idx - cols));
-                    } else if app_count > 0 && !self.config.settings.hide_applications {
-                        self.pad_focus = Some((FocusSection::Apps, idx.min(app_count - 1)));
-                    }
-                } else if (dir & PAD_DOWN) != 0 && !is_single_row_games && game_count > cols {
-                    let row = idx / cols;
-                    let last_row = (game_count - 1) / cols;
-                    if row < last_row {
-                        self.pad_focus = Some((FocusSection::Games, (idx + cols).min(game_count - 1)));
+                } else if (dir & PAD_UP) != 0 && !self.config.settings.hide_applications {
+                    let target_row = if two_rows && !row1.is_empty() {
+                        &row1
+                    } else if !row0.is_empty() {
+                        &row0
+                    } else {
+                        &row1
+                    };
+                    if let Some((gi, _)) = target_row.get(idx.min(target_row.len().saturating_sub(1)))
+                    {
+                        self.pad_focus = Some((FocusSection::Apps, *gi));
                     }
                 }
             }
             FocusSection::Apps => {
-                if (dir & PAD_LEFT) != 0 && idx > 0 {
-                    self.pad_focus = Some((FocusSection::Apps, idx - 1));
-                } else if (dir & PAD_RIGHT) != 0 && idx + 1 < app_count {
-                    self.pad_focus = Some((FocusSection::Apps, idx + 1));
-                } else if (dir & PAD_DOWN) != 0 && game_count > 0 {
-                    self.pad_focus = Some((FocusSection::Games, idx.min(game_count - 1)));
+                let (cur_row, cur_local) = if let Some(pos) = row0.iter().position(|(gi, _)| *gi == idx) {
+                    (0u8, pos)
+                } else if let Some(pos) = row1.iter().position(|(gi, _)| *gi == idx) {
+                    (1u8, pos)
+                } else {
+                    (0u8, 0)
+                };
+                let cur_slice = if cur_row == 0 { &row0 } else { &row1 };
+                if (dir & PAD_LEFT) != 0 && cur_local > 0 {
+                    self.pad_focus = Some((FocusSection::Apps, cur_slice[cur_local - 1].0));
+                } else if (dir & PAD_RIGHT) != 0 && cur_local + 1 < cur_slice.len() {
+                    self.pad_focus = Some((FocusSection::Apps, cur_slice[cur_local + 1].0));
+                } else if (dir & PAD_UP) != 0 && cur_row == 1 && !row0.is_empty() {
+                    let gi = row0[cur_local.min(row0.len() - 1)].0;
+                    self.pad_focus = Some((FocusSection::Apps, gi));
+                } else if (dir & PAD_DOWN) != 0 {
+                    if cur_row == 0 && two_rows && !row1.is_empty() {
+                        let gi = row1[cur_local.min(row1.len() - 1)].0;
+                        self.pad_focus = Some((FocusSection::Apps, gi));
+                    } else if game_count > 0 {
+                        self.pad_focus = Some((FocusSection::Games, cur_local.min(game_count - 1)));
+                    }
                 }
             }
         }
         if self.pad_focus != prev {
             self.games_scroll_animating = false;
-            self.apps_scroll_animating = false;
+            self.games_scroll_apply = false;
+            self.apps_scroll_animating = [false, false];
+            self.apps_scroll_apply = [false, false];
             self.pad_scroll_pending = true;
             if matches!(self.pad_focus, Some((FocusSection::Games, _)))
                 && self.config.settings.controller_sound_enabled
@@ -906,10 +1238,6 @@ impl eframe::App for KokoApp {
             self.weather_rx = None;
             self.trigger_weather_fetch();
         }
-        if self.settings_ui.rerun_onboarding_requested {
-            self.settings_ui.rerun_onboarding_requested = false;
-            self.onboarding = Some(OnboardingWizard::new(&self.config));
-        }
 
         let screen = ctx.screen_rect();
         if screen.width() < 10.0 || screen.height() < 10.0 {
@@ -938,69 +1266,172 @@ impl eframe::App for KokoApp {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             if let Some(pointer) = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
             {
-                let slots = match drag.section {
-                    FocusSection::Apps => &self.prev_app_slots,
-                    FocusSection::Games => &self.prev_game_slots,
-                };
-                drag.hover_target_idx = slots
-                    .iter()
-                    .min_by(|(_, a), (_, b)| {
-                        a.center()
-                            .distance_sq(pointer)
-                            .total_cmp(&b.center().distance_sq(pointer))
-                    })
-                    .map(|(idx, _)| *idx);
+                match drag.section {
+                    FocusSection::Games => {
+                        drag.hover_target_row = 0;
+                        drag.hover_target_idx = self
+                            .prev_game_slots
+                            .iter()
+                            .min_by(|(_, a), (_, b)| {
+                                a.center()
+                                    .distance_sq(pointer)
+                                    .total_cmp(&b.center().distance_sq(pointer))
+                            })
+                            .map(|(idx, _)| *idx);
+                    }
+                    FocusSection::Apps => {
+                        let target_row = if !self.config.settings.app_two_rows {
+                            0u8
+                        } else if self.app_row_rects[0] != Rect::NOTHING
+                            && self.app_row_rects[0].contains(pointer)
+                        {
+                            0u8
+                        } else if self.app_row_rects[1] != Rect::NOTHING
+                            && self.app_row_rects[1].contains(pointer)
+                        {
+                            1u8
+                        } else if self.app_row_rects[0] != Rect::NOTHING
+                            && self.app_row_rects[1] != Rect::NOTHING
+                        {
+                            let d0 = (pointer.y - self.app_row_rects[0].center().y).abs();
+                            let d1 = (pointer.y - self.app_row_rects[1].center().y).abs();
+                            if d1 < d0 { 1u8 } else { 0u8 }
+                        } else {
+                            drag.src_row
+                        };
+                        drag.hover_target_row = target_row;
+                        let row_slots: Vec<(usize, Rect)> = self
+                            .prev_app_slots
+                            .iter()
+                            .filter(|(_, r, _, _)| *r == target_row)
+                            .map(|(_, _, local_i, rect)| (*local_i, *rect))
+                            .collect();
+                        if target_row == drag.src_row {
+                            drag.hover_target_idx = row_slots
+                                .iter()
+                                .min_by(|(_, a), (_, b)| {
+                                    (a.center().x - pointer.x)
+                                        .abs()
+                                        .total_cmp(&(b.center().x - pointer.x).abs())
+                                })
+                                .map(|(idx, _)| *idx);
+                        } else {
+                            let insert_idx =
+                                row_slots.iter().filter(|(_, r)| r.center().x < pointer.x).count();
+                            drag.hover_target_idx = Some(insert_idx);
+                        }
+                    }
+                }
             }
             if ctx.input(|i| !i.pointer.primary_down()) {
                 let finished = self.drag_state.take();
                 let pointer = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
                 if let Some(d) = finished {
                     if let Some(target_idx) = d.hover_target_idx {
-                        let old_list = match d.section {
-                            FocusSection::Apps => self.visible_apps(),
-                            FocusSection::Games => self.visible_games(),
-                        };
-                        let prev_slots = match d.section {
-                            FocusSection::Apps => self.prev_app_slots.clone(),
-                            FocusSection::Games => self.prev_game_slots.clone(),
-                        };
-                        let old_offsets = match d.section {
-                            FocusSection::Apps => self.app_visual_offsets.clone(),
-                            FocusSection::Games => self.game_visual_offsets.clone(),
-                        };
-
-                        self.reorder_visible_item(d.section, &d.name, &d.path, target_idx);
-
-                        let new_list = match d.section {
-                            FocusSection::Apps => self.visible_apps(),
-                            FocusSection::Games => self.visible_games(),
-                        };
-                        let target_offsets = match d.section {
-                            FocusSection::Apps => &mut self.app_visual_offsets,
-                            FocusSection::Games => &mut self.game_visual_offsets,
-                        };
                         let ghost_min = pointer.map(|p| p - d.grab_offset);
-                        for (new_idx, item) in new_list.iter().enumerate() {
-                            let Some((_, new_slot)) =
-                                prev_slots.iter().find(|(i, _)| *i == new_idx)
-                            else {
-                                continue;
-                            };
-                            let key = format!("{}|{}", item.name, item.path);
-                            if item.name == d.name && item.path == d.path {
-                                if let Some(gm) = ghost_min {
-                                    target_offsets.insert(key, gm - new_slot.min);
+                        match d.section {
+                            FocusSection::Games => {
+                                let old_list = self.visible_games();
+                                let prev_slots = self.prev_game_slots.clone();
+                                let old_offsets = self.game_visual_offsets.clone();
+                                self.reorder_visible_item(
+                                    FocusSection::Games,
+                                    &d.name,
+                                    &d.path,
+                                    target_idx,
+                                );
+                                let new_list = self.visible_games();
+                                for (new_idx, item) in new_list.iter().enumerate() {
+                                    let Some((_, new_slot)) =
+                                        prev_slots.iter().find(|(i, _)| *i == new_idx)
+                                    else {
+                                        continue;
+                                    };
+                                    let key = format!("{}|{}", item.name, item.path);
+                                    if item.name == d.name && item.path == d.path {
+                                        if let Some(gm) = ghost_min {
+                                            self.game_visual_offsets.insert(key, gm - new_slot.min);
+                                        }
+                                    } else if let Some(old_idx) = old_list
+                                        .iter()
+                                        .position(|x| x.name == item.name && x.path == item.path)
+                                    {
+                                        if let Some((_, old_slot)) =
+                                            prev_slots.iter().find(|(i, _)| *i == old_idx)
+                                        {
+                                            let cur_off = old_offsets
+                                                .get(&key)
+                                                .copied()
+                                                .unwrap_or(Vec2::ZERO);
+                                            self.game_visual_offsets
+                                                .insert(key, (old_slot.min + cur_off) - new_slot.min);
+                                        }
+                                    }
                                 }
-                            } else if let Some(old_idx) = old_list
-                                .iter()
-                                .position(|x| x.name == item.name && x.path == item.path)
-                            {
-                                if let Some((_, old_slot)) =
-                                    prev_slots.iter().find(|(i, _)| *i == old_idx)
-                                {
-                                    let cur_off = old_offsets.get(&key).copied().unwrap_or(Vec2::ZERO);
-                                    target_offsets
-                                        .insert(key, (old_slot.min + cur_off) - new_slot.min);
+                            }
+                            FocusSection::Apps => {
+                                let old_rows = [
+                                    self.apps_for_row_indexed(0),
+                                    self.apps_for_row_indexed(1),
+                                ];
+                                let prev_slots = self.prev_app_slots.clone();
+                                let old_offsets = self.app_visual_offsets.clone();
+                                let origins = self.app_row_origins;
+                                let step_x = self.app_slot_step_x;
+
+                                self.reorder_app_item(
+                                    &d.name,
+                                    &d.path,
+                                    d.hover_target_row,
+                                    target_idx,
+                                );
+
+                                let row_limit =
+                                    if self.config.settings.app_two_rows { 2u8 } else { 1u8 };
+                                for r in 0..row_limit {
+                                    let new_row = self.apps_for_row_indexed(r);
+                                    for (new_local, (_, item)) in new_row.iter().enumerate() {
+                                        let new_min = prev_slots
+                                            .iter()
+                                            .find(|(_, pr, li, _)| *pr == r && *li == new_local)
+                                            .map(|(_, _, _, rect)| rect.min)
+                                            .unwrap_or_else(|| {
+                                                origins[r as usize]
+                                                    + Vec2::new((new_local as f32) * step_x, 0.0)
+                                            });
+                                        let key = format!("{}|{}", item.name, item.path);
+                                        if item.name == d.name && item.path == d.path {
+                                            if let Some(gm) = ghost_min {
+                                                self.app_visual_offsets.insert(key, gm - new_min);
+                                            }
+                                        } else {
+                                            let old_found = (0..row_limit).find_map(|or| {
+                                                old_rows[or as usize]
+                                                    .iter()
+                                                    .position(|(_, x)| {
+                                                        x.name == item.name && x.path == item.path
+                                                    })
+                                                    .map(|ol| (or, ol))
+                                            });
+                                            if let Some((old_r, old_local)) = old_found {
+                                                if let Some((_, _, _, old_slot)) = prev_slots
+                                                    .iter()
+                                                    .find(|(_, pr, li, _)| {
+                                                        *pr == old_r && *li == old_local
+                                                    })
+                                                {
+                                                    let cur_off = old_offsets
+                                                        .get(&key)
+                                                        .copied()
+                                                        .unwrap_or(Vec2::ZERO);
+                                                    self.app_visual_offsets.insert(
+                                                        key,
+                                                        (old_slot.min + cur_off) - new_min,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1009,13 +1440,9 @@ impl eframe::App for KokoApp {
             }
         }
 
-        // Keep desktop overlay pinned to bottom, raise to Normal while Settings/Onboarding/Add modals are open,
-        // and show the Koko "K" icon in the Windows taskbar while Settings/modals are open.
-        let wants_modal_level = self.onboarding.is_some()
-            || self.settings_ui.open
-            || self.settings_ui.edit_modal.is_some()
-            || self.settings_ui.picker_modal.is_some()
-            || self.settings_ui.add_choice_open;
+        // Keep desktop overlay permanently pinned to bottom (even while Settings is open)
+        // so Alt+Tab never raises the fullscreen launcher over other windows; only Onboarding uses the root window.
+        let wants_modal_level = self.onboarding.is_some();
         if wants_modal_level != self.modal_on_top {
             self.modal_on_top = wants_modal_level;
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if wants_modal_level {
@@ -1102,52 +1529,112 @@ impl eframe::App for KokoApp {
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
 
         let mut any_tile_animating = false;
-        let vis_apps = self.visible_apps();
         let vis_games = self.visible_games();
+        let app_rows_items = [
+            self.apps_for_row_indexed(0),
+            self.apps_for_row_indexed(1),
+        ];
 
-        // Live neighbor-sliding targets while dragging + smooth post-drop glide to zero
-        for (section, items, slots, offsets_map) in [
-            (
-                FocusSection::Apps,
-                &vis_apps,
-                &self.prev_app_slots,
-                &mut self.app_visual_offsets,
-            ),
-            (
-                FocusSection::Games,
-                &vis_games,
-                &self.prev_game_slots,
-                &mut self.game_visual_offsets,
-            ),
-        ] {
-            let active_drag = self
-                .drag_state
-                .as_ref()
-                .filter(|d| d.section == section)
-                .map(|d| (d.src_idx, d.hover_target_idx.unwrap_or(d.src_idx)));
+        // Animate newly revealed games (e.g. when raising "Max games shown")
+        let cur_game_keys: HashSet<String> = vis_games
+            .iter()
+            .map(|g| format!("{}|{}", g.name, g.path))
+            .collect();
+        if !self.games_reveal_seeded {
+            self.prev_visible_game_keys = cur_game_keys;
+            self.games_reveal_seeded = true;
+        } else {
+            let now_anim = Instant::now();
+            let mut new_stagger = 0usize;
+            for g in &vis_games {
+                let key = format!("{}|{}", g.name, g.path);
+                if !self.prev_visible_game_keys.contains(&key) {
+                    let delay = (new_stagger.min(8) as f32) * 0.032;
+                    self.game_reveal_anims.insert(key, (now_anim, delay));
+                    new_stagger += 1;
+                }
+            }
+            self.game_reveal_anims
+                .retain(|k, (t, d)| cur_game_keys.contains(k) && t.elapsed().as_secs_f32() < *d + 0.30);
+            self.prev_visible_game_keys = cur_game_keys;
+            if !self.game_reveal_anims.is_empty() {
+                any_tile_animating = true;
+            }
+        }
 
-            if let Some((src, dst)) = active_drag {
-                let ease = 1.0 - (-20.0 * dt).exp();
-                for (idx, item) in items.iter().enumerate() {
-                    if idx == src {
+        // Live neighbor-sliding targets while dragging Apps (supports 1 or 2 independent rows)
+        if let Some(d) = self.drag_state.as_ref().filter(|d| d.section == FocusSection::Apps) {
+            let src_row = d.src_row;
+            let src_local = d.src_idx;
+            let dst_row = d.hover_target_row;
+            let dst_local = d.hover_target_idx.unwrap_or(src_local);
+            let ease = 1.0 - (-20.0 * dt).exp();
+            let row_limit = if self.config.settings.app_two_rows { 2u8 } else { 1u8 };
+            for r in 0..row_limit {
+                for (local_idx, (_, item)) in app_rows_items[r as usize].iter().enumerate() {
+                    if r == src_row && local_idx == src_local {
                         continue;
                     }
-                    let shifted_idx = if src < dst && idx > src && idx <= dst {
-                        idx - 1
-                    } else if src > dst && idx >= dst && idx < src {
-                        idx + 1
+                    let target = if src_row == dst_row {
+                        if r != src_row {
+                            Vec2::ZERO
+                        } else {
+                            let shifted = if src_local < dst_local
+                                && local_idx > src_local
+                                && local_idx <= dst_local
+                            {
+                                local_idx - 1
+                            } else if src_local > dst_local
+                                && local_idx >= dst_local
+                                && local_idx < src_local
+                            {
+                                local_idx + 1
+                            } else {
+                                local_idx
+                            };
+                            match (
+                                self.prev_app_slots
+                                    .iter()
+                                    .find(|(_, pr, li, _)| *pr == r && *li == local_idx),
+                                self.prev_app_slots
+                                    .iter()
+                                    .find(|(_, pr, li, _)| *pr == r && *li == shifted),
+                            ) {
+                                (Some((_, _, _, orig_r)), Some((_, _, _, new_r))) => {
+                                    new_r.min - orig_r.min
+                                }
+                                _ => Vec2::ZERO,
+                            }
+                        }
+                    } else if r == src_row {
+                        if local_idx > src_local {
+                            match (
+                                self.prev_app_slots
+                                    .iter()
+                                    .find(|(_, pr, li, _)| *pr == r && *li == local_idx),
+                                self.prev_app_slots
+                                    .iter()
+                                    .find(|(_, pr, li, _)| *pr == r && *li == local_idx - 1),
+                            ) {
+                                (Some((_, _, _, orig_r)), Some((_, _, _, new_r))) => {
+                                    new_r.min - orig_r.min
+                                }
+                                _ => Vec2::ZERO,
+                            }
+                        } else {
+                            Vec2::ZERO
+                        }
+                    } else if r == dst_row {
+                        if local_idx >= dst_local {
+                            Vec2::new(self.app_slot_step_x, 0.0)
+                        } else {
+                            Vec2::ZERO
+                        }
                     } else {
-                        idx
-                    };
-                    let target = match (
-                        slots.iter().find(|(i, _)| *i == idx),
-                        slots.iter().find(|(i, _)| *i == shifted_idx),
-                    ) {
-                        (Some((_, orig_r)), Some((_, new_r))) => new_r.min - orig_r.min,
-                        _ => Vec2::ZERO,
+                        Vec2::ZERO
                     };
                     let key = format!("{}|{}", item.name, item.path);
-                    let cur = offsets_map.entry(key).or_insert(Vec2::ZERO);
+                    let cur = self.app_visual_offsets.entry(key).or_insert(Vec2::ZERO);
                     let diff = target - *cur;
                     if diff.length_sq() > 0.25 {
                         *cur += diff * ease;
@@ -1156,19 +1643,69 @@ impl eframe::App for KokoApp {
                         *cur = target;
                     }
                 }
-            } else {
-                let ease = 1.0 - (-15.0 * dt).exp();
-                for offset in offsets_map.values_mut() {
-                    if offset.length_sq() > 0.25 {
-                        *offset += (Vec2::ZERO - *offset) * ease;
-                        any_tile_animating = true;
-                    } else {
-                        *offset = Vec2::ZERO;
-                    }
-                }
-                offsets_map.retain(|_, v| v.length_sq() > 0.1);
             }
+        } else {
+            let ease = 1.0 - (-15.0 * dt).exp();
+            for offset in self.app_visual_offsets.values_mut() {
+                if offset.length_sq() > 0.25 {
+                    *offset += (Vec2::ZERO - *offset) * ease;
+                    any_tile_animating = true;
+                } else {
+                    *offset = Vec2::ZERO;
+                }
+            }
+            self.app_visual_offsets.retain(|_, v| v.length_sq() > 0.1);
         }
+
+        // Live neighbor-sliding targets while dragging Games
+        if let Some((src, dst)) = self
+            .drag_state
+            .as_ref()
+            .filter(|d| d.section == FocusSection::Games)
+            .map(|d| (d.src_idx, d.hover_target_idx.unwrap_or(d.src_idx)))
+        {
+            let ease = 1.0 - (-20.0 * dt).exp();
+            for (idx, item) in vis_games.iter().enumerate() {
+                if idx == src {
+                    continue;
+                }
+                let shifted_idx = if src < dst && idx > src && idx <= dst {
+                    idx - 1
+                } else if src > dst && idx >= dst && idx < src {
+                    idx + 1
+                } else {
+                    idx
+                };
+                let target = match (
+                    self.prev_game_slots.iter().find(|(i, _)| *i == idx),
+                    self.prev_game_slots.iter().find(|(i, _)| *i == shifted_idx),
+                ) {
+                    (Some((_, orig_r)), Some((_, new_r))) => new_r.min - orig_r.min,
+                    _ => Vec2::ZERO,
+                };
+                let key = format!("{}|{}", item.name, item.path);
+                let cur = self.game_visual_offsets.entry(key).or_insert(Vec2::ZERO);
+                let diff = target - *cur;
+                if diff.length_sq() > 0.25 {
+                    *cur += diff * ease;
+                    any_tile_animating = true;
+                } else {
+                    *cur = target;
+                }
+            }
+        } else {
+            let ease = 1.0 - (-15.0 * dt).exp();
+            for offset in self.game_visual_offsets.values_mut() {
+                if offset.length_sq() > 0.25 {
+                    *offset += (Vec2::ZERO - *offset) * ease;
+                    any_tile_animating = true;
+                } else {
+                    *offset = Vec2::ZERO;
+                }
+            }
+            self.game_visual_offsets.retain(|_, v| v.length_sq() > 0.1);
+        }
+
         if any_tile_animating {
             ctx.request_repaint();
         }
@@ -1354,8 +1891,7 @@ impl eframe::App for KokoApp {
                     }
                 }
 
-                // Bottom-anchored Applications + Games bars
-                let apps = vis_apps;
+                // Bottom-anchored Applications (1 or 2 independent rows) + Games (1 row) bars
                 let games = vis_games;
                 let icon_card_side = f32::from(self.config.settings.app_icon_size) + 28.0;
                 let cover_w = f32::from(self.config.settings.game_cover_width);
@@ -1375,404 +1911,647 @@ impl eframe::App for KokoApp {
 
                 let avail_w = (screen.width() - margin_x * 2.0).max(200.0);
                 let game_gap = 24.0_f32;
-                let cols_per_row =
-                    ((avail_w + game_gap) / (cover_w + game_gap)).floor().max(1.0) as usize;
-                self.last_cols_per_row = cols_per_row;
-                let rows_count = if self.config.settings.game_grid_rows == 1 || games.is_empty() {
-                    1
-                } else {
-                    let needed = (games.len() + cols_per_row - 1) / cols_per_row;
-                    if self.config.settings.game_grid_rows == 0 {
-                        needed.min(3).max(1)
-                    } else {
-                        needed.min(self.config.settings.game_grid_rows as usize).max(1)
-                    }
-                };
-
-                let row_step = cover_h + 36.0;
-                let games_block_h = rows_count as f32 * row_step;
+                let game_zoom_ratio = f32::from(self.config.settings.game_hover_zoom) / 100.0;
+                let game_zoom_half_h = cover_h * game_zoom_ratio * 0.5;
+                let games_block_h = cover_h + 36.0 + game_zoom_half_h * 0.65;
                 let games_y = screen.max.y - bottom_pad - games_block_h - 6.0;
-                let apps_y = games_y - icon_card_side - 44.0;
+
+                let app_zoom_grow = f32::from(self.config.settings.app_hover_zoom) * 0.5;
+                let app_top_pad = app_zoom_grow * 1.45 + 6.0;
+                let app_bottom_pad = app_zoom_grow * 0.55 + 26.0;
+                let app_side_pad = (app_zoom_grow + 6.0).clamp(10.0, (margin_x - 2.0).max(10.0));
+                let two_app_rows = self.config.settings.app_two_rows;
+                let two_rows_raw = ctx.animate_bool_with_time(
+                    egui::Id::new("app_two_rows_anim"),
+                    two_app_rows,
+                    0.28,
+                );
+                let two_rows_t = ease_out_cubic(two_rows_raw);
+                let app_row_count = if two_app_rows || two_rows_t > 0.01 { 2usize } else { 1usize };
+                let app_row_step = (icon_card_side + app_top_pad + app_bottom_pad + 4.0)
+                    .max(icon_card_side + 46.0);
+                let slot_w = icon_card_side + 12.0;
+                self.app_slot_step_x = slot_w + 18.0;
+                self.app_row_rects = [Rect::NOTHING, Rect::NOTHING];
+
+                let apps_base_y = games_y - game_zoom_half_h * 1.55 - icon_card_side - 44.0;
 
                 if !self.config.settings.hide_applications {
-                    let app_strip_rect = Rect::from_min_size(
-                        Pos2::new(margin_x - 10.0, apps_y - 16.0),
-                        Vec2::new(avail_w + 20.0, icon_card_side + 56.0),
-                    );
-                    let slot_w = icon_card_side + 12.0;
-                    let apps_content_w = ((apps.len() + 1) as f32) * (slot_w + 18.0) + 20.0;
-                    let max_apps_scroll = (apps_content_w - app_strip_rect.width()).max(0.0);
+                    for row_idx in 0..app_row_count {
+                        let row_u8 = row_idx as u8;
+                        let row_alpha_mult = if row_idx == 1 { two_rows_t } else { 1.0 };
+                        let row_slide_dy = if row_idx == 1 { (1.0 - two_rows_t) * 14.0 } else { 0.0 };
+                        let rows_from_bottom = if row_idx == 0 { two_rows_t } else { 0.0 };
+                        let row_y = apps_base_y - rows_from_bottom * app_row_step + row_slide_dy;
+                        let app_strip_rect = Rect::from_min_size(
+                            Pos2::new(margin_x - app_side_pad, row_y - app_top_pad),
+                            Vec2::new(
+                                avail_w + app_side_pad * 2.0,
+                                icon_card_side + app_top_pad + app_bottom_pad,
+                            ),
+                        );
+                        self.app_row_rects[row_idx] = app_strip_rect;
 
-                    if !wants_modal_level
-                        && max_apps_scroll > 0.5
-                        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| app_strip_rect.contains(p))
-                    {
-                        let raw_d = ctx.input(|i| i.raw_scroll_delta);
-                        if raw_d.y.abs() > 0.01 || raw_d.x.abs() > 0.01 {
-                            self.pad_scroll_pending = false;
-                            self.apps_scroll_target = (self.apps_scroll_target
-                                - raw_d.y * 3.2
-                                - raw_d.x * 2.2)
-                                .clamp(0.0, max_apps_scroll);
-                            self.apps_scroll_animating = true;
+                        let row_apps = &app_rows_items[row_idx];
+                        let has_plus = row_idx == 0;
+                        let max_apps_scroll = self.apps_scroll_max[row_idx];
+
+                        if self.apps_scroll_target[row_idx] > max_apps_scroll {
+                            self.apps_scroll_target[row_idx] = max_apps_scroll;
+                            self.apps_scroll_x[row_idx] =
+                                self.apps_scroll_x[row_idx].min(max_apps_scroll);
                         }
-                    }
-                    if max_apps_scroll > 0.5
-                        && self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Apps)
-                    {
-                        if let Some(ptr) =
-                            ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+
+                        if !wants_modal_level
+                            && max_apps_scroll > 0.5
+                            && ctx
+                                .input(|i| i.pointer.hover_pos())
+                                .is_some_and(|p| app_strip_rect.contains(p))
                         {
-                            let zone = 110.0_f32.min(app_strip_rect.width() * 0.25);
-                            if ptr.x < app_strip_rect.min.x + zone {
-                                let factor =
-                                    ((app_strip_rect.min.x + zone - ptr.x) / zone).clamp(0.0, 1.0);
-                                let vel = 1250.0 * factor.powf(0.85);
-                                self.apps_scroll_target =
-                                    (self.apps_scroll_target - vel * dt).clamp(0.0, max_apps_scroll);
-                                self.apps_scroll_animating = true;
-                                ctx.request_repaint();
-                            } else if ptr.x > app_strip_rect.max.x - zone {
-                                let factor =
-                                    ((ptr.x - (app_strip_rect.max.x - zone)) / zone).clamp(0.0, 1.0);
-                                let vel = 1250.0 * factor.powf(0.85);
-                                self.apps_scroll_target =
-                                    (self.apps_scroll_target + vel * dt).clamp(0.0, max_apps_scroll);
-                                self.apps_scroll_animating = true;
+                            let raw_d = ctx.input(|i| i.raw_scroll_delta);
+                            if raw_d.y.abs() > 0.01 || raw_d.x.abs() > 0.01 {
+                                self.pad_scroll_pending = false;
+                                self.apps_scroll_target[row_idx] = (self.apps_scroll_target[row_idx]
+                                    - raw_d.y * 3.2
+                                    - raw_d.x * 2.2)
+                                    .clamp(0.0, max_apps_scroll);
+                                self.apps_scroll_animating[row_idx] = true;
+                                self.apps_scroll_apply[row_idx] = true;
+                            }
+                        }
+                        if max_apps_scroll > 0.5
+                            && self.drag_state.as_ref().is_some_and(|d| {
+                                d.section == FocusSection::Apps && d.hover_target_row == row_u8
+                            })
+                        {
+                            if let Some(ptr) =
+                                ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                            {
+                                let zone = 110.0_f32.min(app_strip_rect.width() * 0.25);
+                                if ptr.x < app_strip_rect.min.x + zone {
+                                    let factor = ((app_strip_rect.min.x + zone - ptr.x) / zone)
+                                        .clamp(0.0, 1.0);
+                                    let vel = 1250.0 * factor.powf(0.85);
+                                    self.apps_scroll_target[row_idx] =
+                                        (self.apps_scroll_target[row_idx] - vel * dt)
+                                            .clamp(0.0, max_apps_scroll);
+                                    self.apps_scroll_animating[row_idx] = true;
+                                    self.apps_scroll_apply[row_idx] = true;
+                                    ctx.request_repaint();
+                                } else if ptr.x > app_strip_rect.max.x - zone {
+                                    let factor = ((ptr.x - (app_strip_rect.max.x - zone)) / zone)
+                                        .clamp(0.0, 1.0);
+                                    let vel = 1250.0 * factor.powf(0.85);
+                                    self.apps_scroll_target[row_idx] =
+                                        (self.apps_scroll_target[row_idx] + vel * dt)
+                                            .clamp(0.0, max_apps_scroll);
+                                    self.apps_scroll_animating[row_idx] = true;
+                                    self.apps_scroll_apply[row_idx] = true;
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
+                        let mut apply_app_offset = self.apps_scroll_apply[row_idx];
+                        if self.apps_scroll_animating[row_idx] {
+                            apply_app_offset = true;
+                            let diff = self.apps_scroll_target[row_idx] - self.apps_scroll_x[row_idx];
+                            if diff.abs() < 0.35 {
+                                self.apps_scroll_x[row_idx] = self.apps_scroll_target[row_idx];
+                                self.apps_scroll_animating[row_idx] = false;
+                                            self.apps_scroll_apply[row_idx] = false;
+                                self.apps_scroll_apply[row_idx] = false;
+                            } else {
+                                let alpha = 1.0 - (-18.0 * dt).exp();
+                                self.apps_scroll_x[row_idx] += diff * alpha;
                                 ctx.request_repaint();
                             }
                         }
-                    }
-                    if self.apps_scroll_animating {
-                        let diff = self.apps_scroll_target - self.apps_scroll_x;
-                        if diff.abs() < 0.5 {
-                            self.apps_scroll_x = self.apps_scroll_target;
-                            self.apps_scroll_animating = false;
-                        } else {
-                            let alpha = 1.0 - (-18.0 * dt).exp();
-                            self.apps_scroll_x += diff * alpha;
-                            ctx.request_repaint();
+
+                        let fade = HorizontalFade::from_strip(
+                            app_strip_rect,
+                            self.apps_scroll_x[row_idx],
+                            max_apps_scroll,
+                            56.0 + app_side_pad,
+                        );
+
+                        let mut strip_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(app_strip_rect));
+                        let mut app_sa = egui::ScrollArea::horizontal()
+                            .id_salt(("apps_bar_scroll", row_idx))
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            );
+                        if apply_app_offset {
+                            app_sa = app_sa.horizontal_scroll_offset(self.apps_scroll_x[row_idx]);
                         }
-                    }
+                        let app_sa_out = app_sa.show(&mut strip_ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.add_space(app_top_pad);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(app_side_pad);
+                                    ui.spacing_mut().item_spacing.x = 18.0;
+                                    let row_origin = ui.cursor().min;
+                                    self.app_row_origins[row_idx] = row_origin;
 
-                    let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(app_strip_rect));
-                    let mut app_sa = egui::ScrollArea::horizontal()
-                        .id_salt("apps_bar_scroll")
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-                    if self.apps_scroll_animating {
-                        app_sa = app_sa.horizontal_scroll_offset(self.apps_scroll_x);
-                    }
-                    let app_sa_out = app_sa.show(&mut strip_ui, |ui| {
-
-                        ui.vertical(|ui| {
-                            ui.add_space(14.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(10.0);
-                                ui.spacing_mut().item_spacing.x = 18.0;
-                                if let Some(drag) = self
-                                    .drag_state
-                                    .as_ref()
-                                    .filter(|d| d.section == FocusSection::Apps)
-                                {
-                                    if !apps.is_empty() {
+                                    if let Some(drag) = self
+                                        .drag_state
+                                        .as_ref()
+                                        .filter(|d| {
+                                            d.section == FocusSection::Apps
+                                                && d.hover_target_row == row_u8
+                                        })
+                                    {
+                                        let max_dst = if drag.src_row == row_u8 {
+                                            row_apps.len().saturating_sub(1)
+                                        } else {
+                                            row_apps.len()
+                                        };
                                         let dst = drag
                                             .hover_target_idx
-                                            .unwrap_or(drag.src_idx)
-                                            .min(apps.len() - 1);
-                                        let origin = ui.cursor().min;
-                                        let ph_slot_x = origin.x + (dst as f32) * (slot_w + 18.0);
+                                            .unwrap_or(if drag.src_row == row_u8 {
+                                                drag.src_idx
+                                            } else {
+                                                row_apps.len()
+                                            })
+                                            .min(max_dst);
+                                        let ph_slot_x = row_origin.x + (dst as f32) * (slot_w + 18.0);
                                         let ph_rect = Rect::from_center_size(
                                             Pos2::new(
                                                 ph_slot_x + slot_w * 0.5,
-                                                origin.y + icon_card_side * 0.5,
+                                                row_origin.y + icon_card_side * 0.5,
                                             ),
                                             Vec2::splat(icon_card_side),
                                         );
                                         let ph_round = (self.config.settings.icon_roundness as f32
                                             / 100.0)
                                             * (ph_rect.width() * 0.5);
-                                        ui.painter().rect(
+                                        paint_rounded_rect_faded(
+                                            ui.painter(),
                                             ph_rect,
-                                            Rounding::same(ph_round),
+                                            ph_round,
                                             Color32::from_rgba_premultiplied(44, 48, 58, 92),
+                                            fade,
+                                        );
+                                        paint_rounded_stroke_faded(
+                                            ui.painter(),
+                                            ph_rect,
+                                            ph_round,
                                             Stroke::new(1.3_f32, premul_white(95)),
+                                            fade,
                                         );
                                     }
-                                }
 
-                                for (idx, item) in apps.iter().enumerate() {
-                                    let focused = self.pad_focus == Some((FocusSection::Apps, idx));
-                                    let slot_h = icon_card_side + 26.0;
-                                    let (slot_rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(slot_w, slot_h),
-                                        Sense::click_and_drag(),
-                                    );
-                                    let base_rect = Rect::from_center_size(
-                                        Pos2::new(
-                                            slot_rect.center().x,
-                                            slot_rect.min.y + icon_card_side * 0.5,
-                                        ),
-                                        Vec2::splat(icon_card_side),
-                                    );
-                                    self.cur_app_slots.push((idx, base_rect));
-
-                                    let is_dragged_src = self.drag_state.as_ref().is_some_and(|d| {
-                                        d.section == FocusSection::Apps
-                                            && d.name == item.name
-                                            && d.path == item.path
-                                    });
-
-
-                                    let icon_entry = self.load_app_icon(ctx, item);
-
-                                    if resp.drag_started_by(egui::PointerButton::Primary)
-                                        && self.drag_state.is_none()
+                                    if row_idx == 1 && row_apps.is_empty() && !self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Apps && d.hover_target_row == 1)
                                     {
-                                        let grab_offset = ctx
-                                            .input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
-                                            .map(|p| p - base_rect.min)
-                                            .unwrap_or(base_rect.size() * 0.5);
-                                        self.drag_state = Some(DragReorderState {
-                                            section: FocusSection::Apps,
-                                            src_idx: idx,
-                                            name: item.name.clone(),
-                                            path: item.path.clone(),
-                                            icon: item.icon.clone(),
-                                            ghost_app: icon_entry.clone(),
-                                            grab_offset,
-                                            card_size: base_rect.size(),
-                                            hover_target_idx: Some(idx),
-                                        });
-                                        self.apps_scroll_animating = false;
+                                        let hint_w = (slot_w * 1.85).max(136.0);
+                                        let hint_h = icon_card_side + 26.0;
+                                        let (hint_slot, _) = ui.allocate_exact_size(
+                                            Vec2::new(hint_w, hint_h),
+                                            Sense::hover(),
+                                        );
+                                        let hint_rect = Rect::from_min_size(
+                                            hint_slot.min,
+                                            Vec2::new(hint_w, icon_card_side),
+                                        );
+                                        let hint_round = (self.config.settings.icon_roundness as f32
+                                            / 100.0)
+                                            * (icon_card_side * 0.5);
+                                        ui.painter().rect(
+                                            hint_rect,
+                                            Rounding::same(hint_round),
+                                            mul_alpha(
+                                                Color32::from_rgba_premultiplied(16, 20, 28, 72),
+                                                row_alpha_mult,
+                                            ),
+                                            Stroke::new(
+                                                1.0_f32,
+                                                mul_alpha(premul_white(46), row_alpha_mult),
+                                            ),
+                                        );
+                                        ui.painter().text(
+                                            hint_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "Drop apps here",
+                                            FontId::proportional(11.5),
+                                            mul_alpha(premul_white(175), row_alpha_mult),
+                                        );
                                     }
 
-                                    let hov_t = ctx.animate_bool(
-                                        egui::Id::new(("app_hov", &item.path, &item.name)),
-                                        (focused || resp.hovered()) && self.drag_state.is_none(),
-                                    );
-                                    if focused && self.pad_scroll_pending {
-                                        self.pad_scroll_pending = false;
-                                        ui.scroll_to_rect(slot_rect, Some(egui::Align::Center));
-                                    }
+                                    for (local_idx, (global_idx, item)) in
+                                        row_apps.iter().enumerate()
+                                    {
+                                        let focused =
+                                            self.pad_focus == Some((FocusSection::Apps, *global_idx));
+                                        let slot_h = icon_card_side + 26.0;
+                                        let (slot_rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(slot_w, slot_h),
+                                            Sense::click_and_drag(),
+                                        );
+                                        let base_rect = Rect::from_center_size(
+                                            Pos2::new(
+                                                slot_rect.center().x,
+                                                slot_rect.min.y + icon_card_side * 0.5,
+                                            ),
+                                            Vec2::splat(icon_card_side),
+                                        );
+                                        self.cur_app_slots.push((
+                                            *global_idx,
+                                            row_u8,
+                                            local_idx,
+                                            base_rect,
+                                        ));
 
-                                    let anim_offset = self
-                                        .app_visual_offsets
-                                        .get(&format!("{}|{}", item.name, item.path))
-                                        .copied()
-                                        .unwrap_or(Vec2::ZERO);
+                                        let is_dragged_src =
+                                            self.drag_state.as_ref().is_some_and(|d| {
+                                                d.section == FocusSection::Apps
+                                                    && d.name == item.name
+                                                    && d.path == item.path
+                                            });
 
-                                    let (app_alpha, app_dy) =
-                                        self.startup_segment(0.12 + (idx.min(10) as f32) * 0.025, 0.38);
-                                    let grow = hov_t * (f32::from(self.config.settings.app_hover_zoom) * 0.5);
-                                    let card_rect = base_rect
-                                        .translate(anim_offset + Vec2::new(0.0, app_dy))
-                                        .expand(grow);
-                                    let round = (self.config.settings.icon_roundness as f32 / 100.0)
-                                        * (card_rect.width() * 0.5);
+                                        let icon_entry = self.load_app_icon(ctx, item);
 
-                                    if app_alpha > 0.01 {
-                                        if is_dragged_src {
-                                            // Blank destination preview placeholder is painted at hover_target_idx before tiles.
-                                        } else {
-                                            let glass_mode = self.config.settings.app_icon_glass_bg;
-                                            let (surface_bg, surface_border) = app_surface_card_style(
-                                                self.config.settings.surface_style,
-                                                clarity,
-                                                hov_t,
+                                        if resp.drag_started_by(egui::PointerButton::Primary)
+                                            && self.drag_state.is_none()
+                                        {
+                                            let grab_offset = ctx
+                                                .input(|i| {
+                                                    i.pointer
+                                                        .latest_pos()
+                                                        .or(i.pointer.interact_pos())
+                                                })
+                                                .map(|p| p - base_rect.min)
+                                                .unwrap_or(base_rect.size() * 0.5);
+                                            self.drag_state = Some(DragReorderState {
+                                                section: FocusSection::Apps,
+                                                src_row: row_u8,
+                                                src_idx: local_idx,
+                                                name: item.name.clone(),
+                                                path: item.path.clone(),
+                                                icon: item.icon.clone(),
+                                                ghost_app: icon_entry.clone(),
+                                                grab_offset,
+                                                card_size: base_rect.size(),
+                                                hover_target_row: row_u8,
+                                                hover_target_idx: Some(local_idx),
+                                            });
+                                            self.apps_scroll_animating[row_idx] = false;
+                                        }
+
+                                        let hov_t = ctx.animate_bool(
+                                            egui::Id::new((
+                                                "app_hov",
+                                                row_idx,
+                                                &item.path,
+                                                &item.name,
+                                            )),
+                                            (focused || resp.hovered())
+                                                && self.drag_state.is_none(),
+                                        );
+                                        if focused && self.pad_scroll_pending {
+                                            self.pad_scroll_pending = false;
+                                            ui.scroll_to_rect(slot_rect, Some(egui::Align::Center));
+                                        }
+
+                                        let anim_offset = self
+                                            .app_visual_offsets
+                                            .get(&format!("{}|{}", item.name, item.path))
+                                            .copied()
+                                            .unwrap_or(Vec2::ZERO);
+
+                                        let (app_alpha_base, app_dy) = self.startup_segment(
+                                            0.12 + (local_idx.min(10) as f32) * 0.025,
+                                            0.38,
+                                        );
+                                        let app_alpha = app_alpha_base * row_alpha_mult;
+                                        let grow = hov_t * app_zoom_grow;
+                                        let app_lift = hov_t * (app_zoom_grow * 0.45);
+                                        let mut card_rect = base_rect
+                                            .translate(
+                                                anim_offset + Vec2::new(0.0, app_dy - app_lift),
+                                            )
+                                            .expand(grow);
+                                        let at_rest = hov_t < 0.01
+                                            && anim_offset.length_sq() < 0.01
+                                            && app_dy.abs() < 0.01;
+                                        if at_rest {
+                                            let ppp = ctx.pixels_per_point().max(1.0);
+                                            let snap_px = |v: f32| -> f32 { (v * ppp).round() / ppp };
+                                            let side_px = snap_px(card_rect.width());
+                                            card_rect = Rect::from_min_size(
+                                                Pos2::new(
+                                                    snap_px(card_rect.min.x),
+                                                    snap_px(card_rect.min.y),
+                                                ),
+                                                Vec2::splat(side_px),
                                             );
-                                            let card_bg = if glass_mode {
-                                                mul_alpha(surface_bg, app_alpha)
-                                            } else {
-                                                mul_alpha(
-                                                    icon_entry
-                                                        .as_ref()
-                                                        .map(|e| e.bg)
-                                                        .unwrap_or_else(|| {
-                                                            Color32::from_rgba_premultiplied(
-                                                                36, 40, 50, 215,
-                                                            )
-                                                        }),
-                                                    app_alpha,
-                                                )
-                                            };
+                                        }
+                                        let round = (self.config.settings.icon_roundness as f32
+                                            / 100.0)
+                                            * (card_rect.width() * 0.5);
 
-                                            // Only the dragged app shows the accent border; other apps remain normal.
-                                            let border = if focused && self.drag_state.is_none() {
-                                                Stroke::new(2.4_f32, mul_alpha(overlay_accent, app_alpha))
-                                            } else if hov_t > 0.02 {
-                                                let hov_border_col = premul_white((hov_t * 240.0).round() as u8);
-                                                Stroke::new(2.0_f32, mul_alpha(hov_border_col, app_alpha))
-                                            } else if glass_mode {
-                                                Stroke::new(
-                                                    surface_border.width,
-                                                    mul_alpha(surface_border.color, app_alpha),
-                                                )
-                                            } else {
-                                                Stroke::NONE
-                                            };
-
-                                            ui.painter().rect(
-                                                card_rect,
-                                                Rounding::same(round),
-                                                card_bg,
-                                                border,
-                                            );
-
-                                            if let Some(entry) = icon_entry {
-                                                let pad = if glass_mode {
-                                                    card_rect.width()
-                                                        * if entry.full_bleed { 0.11 } else { 0.09 }
-                                                } else if entry.full_bleed {
-                                                    0.0
+                                        if app_alpha > 0.01 {
+                                            if !is_dragged_src {
+                                                let glass_mode =
+                                                    self.config.settings.app_icon_glass_bg;
+                                                let (surface_bg, surface_border) =
+                                                    app_surface_card_style(
+                                                        self.config.settings.surface_style,
+                                                        clarity,
+                                                        hov_t,
+                                                    );
+                                                let card_bg = if glass_mode {
+                                                    mul_alpha(surface_bg, app_alpha)
                                                 } else {
-                                                    card_rect.width() * 0.08
+                                                    mul_alpha(
+                                                        icon_entry
+                                                            .as_ref()
+                                                            .map(|e| e.bg)
+                                                            .unwrap_or_else(|| {
+                                                                Color32::from_rgba_premultiplied(
+                                                                    36, 40, 50, 215,
+                                                                )
+                                                            }),
+                                                        app_alpha,
+                                                    )
                                                 };
-                                                let inner = card_rect.shrink(pad);
-                                                let inner_round = if glass_mode {
-                                                    (round * 0.62).max(5.0)
-                                                } else if entry.full_bleed {
-                                                    round
+
+                                                let border = if focused && self.drag_state.is_none()
+                                                {
+                                                    Stroke::new(
+                                                        2.4_f32,
+                                                        mul_alpha(overlay_accent, app_alpha),
+                                                    )
+                                                } else if hov_t > 0.02 {
+                                                    let hov_border_col = premul_white(
+                                                        (hov_t * 240.0).round() as u8,
+                                                    );
+                                                    Stroke::new(
+                                                        2.0_f32,
+                                                        mul_alpha(hov_border_col, app_alpha),
+                                                    )
+                                                } else if glass_mode {
+                                                    Stroke::new(
+                                                        surface_border.width,
+                                                        mul_alpha(surface_border.color, app_alpha),
+                                                    )
                                                 } else {
-                                                    (round * 0.55).max(4.0)
+                                                    Stroke::NONE
                                                 };
-                                                egui::Image::new(egui::load::SizedTexture::new(
-                                                    entry.tex.id(),
-                                                    inner.size(),
-                                                ))
-                                                .rounding(Rounding::same(inner_round))
-                                                .tint(premul_white((app_alpha * 255.0).round() as u8))
-                                                .paint_at(ui, inner);
-                                            } else {
-                                                let ch = item
-                                                    .name
-                                                    .chars()
-                                                    .next()
-                                                    .unwrap_or('A')
-                                                    .to_uppercase()
-                                                    .to_string();
-                                                ui.painter().text(
-                                                    card_rect.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    ch,
-                                                    FontId::proportional(20.0),
-                                                    mul_alpha(Color32::WHITE, app_alpha),
+
+                                                paint_rounded_rect_faded(
+                                                    ui.painter(),
+                                                    card_rect,
+                                                    round,
+                                                    card_bg,
+                                                    fade,
+                                                );
+                                                paint_rounded_stroke_faded(
+                                                    ui.painter(),
+                                                    card_rect,
+                                                    round,
+                                                    border,
+                                                    fade,
+                                                );
+
+                                                if let Some(entry) = icon_entry {
+                                                    let (tex_id, inner) = if at_rest {
+                                                        let ppp =
+                                                            ctx.pixels_per_point().max(1.0);
+                                                        let snap_px =
+                                                            |v: f32| -> f32 { (v * ppp).round() / ppp };
+                                                        let exact_side =
+                                                            entry.rest_px as f32 / ppp;
+                                                        let min_x = snap_px(
+                                                            card_rect.center().x - exact_side * 0.5,
+                                                        );
+                                                        let min_y = snap_px(
+                                                            card_rect.center().y - exact_side * 0.5,
+                                                        );
+                                                        (
+                                                            entry.rest_tex.id(),
+                                                            Rect::from_min_size(
+                                                                Pos2::new(min_x, min_y),
+                                                                Vec2::splat(exact_side),
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        let pad = if glass_mode {
+                                                            card_rect.width()
+                                                                * if entry.full_bleed {
+                                                                    0.11
+                                                                } else {
+                                                                    0.09
+                                                                }
+                                                        } else if entry.full_bleed {
+                                                            0.0
+                                                        } else {
+                                                            card_rect.width() * 0.08
+                                                        };
+                                                        (entry.tex.id(), card_rect.shrink(pad))
+                                                    };
+                                                    let inner_round = if glass_mode {
+                                                        (round * 0.62).max(5.0)
+                                                    } else if entry.full_bleed {
+                                                        round
+                                                    } else {
+                                                        (round * 0.55).max(4.0)
+                                                    };
+                                                    let full_uv = Rect::from_min_max(
+                                                        Pos2::new(0.0, 0.0),
+                                                        Pos2::new(1.0, 1.0),
+                                                    );
+                                                    paint_rounded_image_faded(
+                                                        ui,
+                                                        tex_id,
+                                                        inner,
+                                                        full_uv,
+                                                        inner_round,
+                                                        premul_white(
+                                                            (app_alpha * 255.0).round() as u8,
+                                                        ),
+                                                        fade,
+                                                    );
+                                                } else {
+                                                    let ch = item
+                                                        .name
+                                                        .chars()
+                                                        .next()
+                                                        .unwrap_or('A')
+                                                        .to_uppercase()
+                                                        .to_string();
+                                                    draw_shadowed_text_faded(
+                                                        ui.painter(),
+                                                        card_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        &ch,
+                                                        FontId::proportional(20.0),
+                                                        mul_alpha(Color32::WHITE, app_alpha),
+                                                        fade,
+                                                    );
+                                                }
+                                            }
+
+                                            if !self.config.settings.hide_applications_label
+                                                && !is_dragged_src
+                                            {
+                                                draw_shadowed_text_faded(
+                                                    ui.painter(),
+                                                    Pos2::new(
+                                                        card_rect.center().x,
+                                                        card_rect.max.y + 6.0,
+                                                    ),
+                                                    egui::Align2::CENTER_TOP,
+                                                    &item.name,
+                                                    FontId::proportional(11.5),
+                                                    mul_alpha(premul_white(245), app_alpha),
+                                                    fade,
                                                 );
                                             }
                                         }
 
-                                        if !self.config.settings.hide_applications_label
-                                            && !is_dragged_src
-                                        {
-                                            draw_shadowed_text(
-                                                ui.painter(),
-                                                Pos2::new(
-                                                    base_rect.center().x + anim_offset.x,
-                                                    base_rect.max.y
-                                                        + anim_offset.y
-                                                        + app_dy
-                                                        + 7.0
-                                                        + grow * 0.4,
-                                                ),
-                                                egui::Align2::CENTER_TOP,
-                                                &item.name,
-                                                FontId::proportional(11.5),
-                                                mul_alpha(premul_white(245), app_alpha),
-                                            );
-                                        }
-                                    }
-
-                                    resp.context_menu(|ui| {
-                                        if ui.button("Hide application").clicked() {
-                                            if let Some(real) = self
-                                                .config
-                                                .apps
-                                                .iter_mut()
-                                                .find(|a| a.name == item.name && a.path == item.path)
-                                            {
-                                                real.hidden = true;
-                                                let _ = self.config.save(&self.paths.config_file);
+                                        resp.context_menu(|ui| {
+                                            if two_app_rows {
+                                                let move_label = if row_u8 == 0 {
+                                                    "Move to Row 2"
+                                                } else {
+                                                    "Move to Row 1"
+                                                };
+                                                if ui.button(move_label).clicked() {
+                                                    let target_r = if row_u8 == 0 { 1 } else { 0 };
+                                                    let target_len =
+                                                        app_rows_items[target_r as usize].len();
+                                                    self.reorder_app_item(
+                                                        &item.name,
+                                                        &item.path,
+                                                        target_r,
+                                                        target_len,
+                                                    );
+                                                    ui.close_menu();
+                                                }
                                             }
-                                            ui.close_menu();
+                                            if ui.button("Hide application").clicked() {
+                                                if let Some(real) = self
+                                                    .config
+                                                    .apps
+                                                    .iter_mut()
+                                                    .find(|a| {
+                                                        a.name == item.name && a.path == item.path
+                                                    })
+                                                {
+                                                    real.hidden = true;
+                                                    let _ =
+                                                        self.config.save(&self.paths.config_file);
+                                                }
+                                                ui.close_menu();
+                                            }
+                                        });
+
+                                        if resp.clicked() && self.drag_state.is_none() {
+                                            let _ = launch_target(&item.path);
                                         }
-                                    });
-
-                                    if resp.clicked() && self.drag_state.is_none() {
-                                        let _ = launch_target(&item.path);
                                     }
-                                }
 
-                                // `+` tile
-                                let add_slot_h = icon_card_side + 26.0;
-                                let (add_slot, add_resp) = ui.allocate_exact_size(
-                                    Vec2::new(slot_w, add_slot_h),
-                                    Sense::click(),
-                                );
-                                let add_hov = ctx.animate_bool(
-                                    egui::Id::new("app_add_hover"),
-                                    add_resp.hovered(),
-                                );
-                                let (add_alpha, add_dy) = self.startup_segment(
-                                    0.12 + (apps.len().min(10) as f32) * 0.025,
-                                    0.38,
-                                );
-                                if add_alpha > 0.01 {
-                                    let add_rect = Rect::from_center_size(
-                                        Pos2::new(
-                                            add_slot.center().x,
-                                            add_slot.min.y + icon_card_side * 0.5 + add_dy,
-                                        ),
-                                        Vec2::splat(icon_card_side),
-                                    )
-                                    .expand(add_hov * 3.0);
-                                    let round = (self.config.settings.icon_roundness as f32 / 100.0)
-                                        * (add_rect.width() * 0.5);
-                                    ui.painter().rect(
-                                        add_rect,
-                                        Rounding::same(round),
-                                        mul_alpha(
-                                            Color32::from_rgba_premultiplied(
-                                                (14.0 + add_hov * 14.0) as u8,
-                                                (18.0 + add_hov * 16.0) as u8,
-                                                (24.0 + add_hov * 20.0) as u8,
-                                                (26.0 + 145.0 * clarity + add_hov * 55.0).min(235.0)
-                                                    as u8,
-                                            ),
-                                            add_alpha,
-                                        ),
-                                        Stroke::new(
-                                            1.1_f32,
-                                            mul_alpha(
-                                                premul_white(
-                                                    (36.0 + 35.0 * clarity + add_hov * 145.0)
+                                    if has_plus {
+                                        let add_slot_h = icon_card_side + 26.0;
+                                        let (add_slot, add_resp) = ui.allocate_exact_size(
+                                            Vec2::new(slot_w, add_slot_h),
+                                            Sense::click(),
+                                        );
+                                        let add_hov = ctx.animate_bool(
+                                            egui::Id::new("app_add_hover"),
+                                            add_resp.hovered(),
+                                        );
+                                        let (add_alpha, add_dy) = self.startup_segment(
+                                            0.12 + (row_apps.len().min(10) as f32) * 0.025,
+                                            0.38,
+                                        );
+                                        if add_alpha > 0.01 {
+                                            let add_rect = Rect::from_center_size(
+                                                Pos2::new(
+                                                    add_slot.center().x,
+                                                    add_slot.min.y + icon_card_side * 0.5 + add_dy,
+                                                ),
+                                                Vec2::splat(icon_card_side),
+                                            )
+                                            .expand(add_hov * 3.0);
+                                            let round = (self.config.settings.icon_roundness as f32
+                                                / 100.0)
+                                                * (add_rect.width() * 0.5);
+                                            let add_bg = mul_alpha(
+                                                Color32::from_rgba_premultiplied(
+                                                    (14.0 + add_hov * 14.0) as u8,
+                                                    (18.0 + add_hov * 16.0) as u8,
+                                                    (24.0 + add_hov * 20.0) as u8,
+                                                    (26.0 + 145.0 * clarity + add_hov * 55.0)
                                                         .min(235.0)
                                                         as u8,
                                                 ),
                                                 add_alpha,
-                                            ),
-                                        ),
-                                    );
-                                    let c = add_rect.center();
-                                    let arm = 8.5_f32;
-                                    let plus_col = mul_alpha(Color32::WHITE, add_alpha);
-                                    ui.painter().line_segment(
-                                        [Pos2::new(c.x - arm, c.y), Pos2::new(c.x + arm, c.y)],
-                                        Stroke::new(2.0_f32, plus_col),
-                                    );
-                                    ui.painter().line_segment(
-                                        [Pos2::new(c.x, c.y - arm), Pos2::new(c.x, c.y + arm)],
-                                        Stroke::new(2.0_f32, plus_col),
-                                    );
-                                }
-                                if add_resp.clicked() {
-                                    self.settings_ui.add_choice_open = true;
-                                }
-                                ui.add_space(10.0);
+                                            );
+                                            let add_stroke = Stroke::new(
+                                                1.1_f32,
+                                                mul_alpha(
+                                                    premul_white(
+                                                        (36.0 + 35.0 * clarity + add_hov * 145.0)
+                                                            .min(235.0)
+                                                            as u8,
+                                                    ),
+                                                    add_alpha,
+                                                ),
+                                            );
+                                            paint_rounded_rect_faded(
+                                                ui.painter(),
+                                                add_rect,
+                                                round,
+                                                add_bg,
+                                                fade,
+                                            );
+                                            paint_rounded_stroke_faded(
+                                                ui.painter(),
+                                                add_rect,
+                                                round,
+                                                add_stroke,
+                                                fade,
+                                            );
+                                            let c = add_rect.center();
+                                            let arm = 8.5_f32;
+                                            let plus_col = mul_alpha(Color32::WHITE, add_alpha);
+                                            paint_horizontal_faded_line(
+                                                ui.painter(),
+                                                Pos2::new(c.x - arm, c.y),
+                                                Pos2::new(c.x + arm, c.y),
+                                                Stroke::new(2.0_f32, plus_col),
+                                                fade,
+                                            );
+                                            let v_a = fade.alpha_at(c.x);
+                                            if v_a > 0.01 {
+                                                ui.painter().line_segment(
+                                                    [
+                                                        Pos2::new(c.x, c.y - arm),
+                                                        Pos2::new(c.x, c.y + arm),
+                                                    ],
+                                                    Stroke::new(2.0_f32, mul_alpha(plus_col, v_a)),
+                                                );
+                                            }
+                                        }
+                                        if add_resp.clicked() {
+                                            self.settings_ui.add_choice_open = true;
+                                        }
+                                    }
+                                    ui.add_space(app_side_pad);
+                                });
                             });
                         });
-                    });
-                    if !self.apps_scroll_animating {
-                        self.apps_scroll_x = app_sa_out.state.offset.x;
-                        self.apps_scroll_target = app_sa_out.state.offset.x;
+                        let new_app_max =
+                            (app_sa_out.content_size.x - app_sa_out.inner_rect.width()).max(0.0);
+                        if (new_app_max - self.apps_scroll_max[row_idx]).abs() > 0.5 {
+                            ctx.request_repaint();
+                        }
+                        self.apps_scroll_max[row_idx] = new_app_max;
+                        if !apply_app_offset {
+                            self.apps_scroll_x[row_idx] = app_sa_out.state.offset.x;
+                            self.apps_scroll_target[row_idx] = app_sa_out.state.offset.x;
+                        }
                     }
                 }
 
@@ -1780,208 +2559,115 @@ impl eframe::App for KokoApp {
                     && !self.config.settings.hide_applications
                     && sep_alpha > 0.01
                 {
-                    let sep_y = games_y - 14.0;
+                    let sep_y = games_y - game_zoom_half_h * 1.45 - 12.0;
                     ui.painter().line_segment(
                         [Pos2::new(margin_x, sep_y), Pos2::new(screen.max.x - margin_x, sep_y)],
                         Stroke::new(1.0_f32, mul_alpha(premul_white(38), sep_alpha)),
                     );
                 }
 
-                // Games bar (kinetic smooth mouse-wheel scroll, drag-to-reorder, last_played bump, hover zoom)
-                let zoom_pad =
-                    cover_w * (f32::from(self.config.settings.game_hover_zoom) / 200.0) + 12.0;
+                // Games bar (1 row, horizontal edge fade, animated additions, hovered cover on top)
+                let zoom_pad = game_zoom_half_h * 1.45 + 14.0;
+                let side_pad = (cover_w * game_zoom_ratio * 0.5 + 4.0).clamp(12.0, margin_x);
                 let games_area = Rect::from_min_size(
-                    Pos2::new(margin_x - 12.0, games_y - zoom_pad),
-                    Vec2::new(avail_w + 24.0, games_block_h + zoom_pad * 2.0),
+                    Pos2::new(margin_x - side_pad, games_y - zoom_pad),
+                    Vec2::new(avail_w + side_pad * 2.0, games_block_h + zoom_pad * 2.0),
                 );
-                let is_grid_mode = rows_count > 1;
-                if is_grid_mode != self.games_scroll_was_grid {
-                    self.games_scroll_was_grid = is_grid_mode;
-                    self.games_scroll_pos = 0.0;
-                    self.games_scroll_target = 0.0;
-                    self.games_scroll_animating = false;
-                }
 
                 let mut games_ui = ui.new_child(egui::UiBuilder::new().max_rect(games_area));
+                let max_scroll_x = self.games_scroll_max;
 
-                if !is_grid_mode {
-                    let games_content_w =
-                        (games.len() as f32) * (cover_w + game_gap) + 28.0 - game_gap.min(24.0);
-                    let max_scroll_x = (games_content_w - games_area.width()).max(0.0);
+                if self.games_scroll_target > max_scroll_x {
+                    self.games_scroll_target = max_scroll_x;
+                    self.games_scroll_pos = self.games_scroll_pos.min(max_scroll_x);
+                }
 
-                    if !wants_modal_level
-                        && max_scroll_x > 0.5
-                        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| games_area.contains(p))
+                if !wants_modal_level
+                    && max_scroll_x > 0.5
+                    && ctx
+                        .input(|i| i.pointer.hover_pos())
+                        .is_some_and(|p| games_area.contains(p))
+                {
+                    let raw_d = ctx.input(|i| i.raw_scroll_delta);
+                    if raw_d.y.abs() > 0.01 || raw_d.x.abs() > 0.01 {
+                        self.pad_scroll_pending = false;
+                        self.games_scroll_target = (self.games_scroll_target
+                            - raw_d.y * 4.2
+                            - raw_d.x * 2.6)
+                            .clamp(0.0, max_scroll_x);
+                        self.games_scroll_animating = true;
+                        self.games_scroll_apply = true;
+                    }
+                }
+
+                if max_scroll_x > 0.5
+                    && self
+                        .drag_state
+                        .as_ref()
+                        .is_some_and(|d| d.section == FocusSection::Games)
+                {
+                    if let Some(ptr) =
+                        ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
                     {
-                        let raw_d = ctx.input(|i| i.raw_scroll_delta);
-                        if raw_d.y.abs() > 0.01 || raw_d.x.abs() > 0.01 {
-                            self.pad_scroll_pending = false;
-                            self.games_scroll_target = (self.games_scroll_target
-                                - raw_d.y * 4.2
-                                - raw_d.x * 2.6)
-                                .clamp(0.0, max_scroll_x);
-                            self.games_scroll_animating = true;
-                        }
-                    }
-
-                    if max_scroll_x > 0.5
-                        && self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Games)
-                    {
-                        if let Some(ptr) =
-                            ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
-                        {
-                            let zone = 150.0_f32.min(games_area.width() * 0.25);
-                            if ptr.x < games_area.min.x + zone {
-                                let factor =
-                                    ((games_area.min.x + zone - ptr.x) / zone).clamp(0.0, 1.0);
-                                let vel = 1450.0 * factor.powf(0.85);
-                                self.games_scroll_target =
-                                    (self.games_scroll_target - vel * dt).clamp(0.0, max_scroll_x);
-                                self.games_scroll_animating = true;
-                                ctx.request_repaint();
-                            } else if ptr.x > games_area.max.x - zone {
-                                let factor =
-                                    ((ptr.x - (games_area.max.x - zone)) / zone).clamp(0.0, 1.0);
-                                let vel = 1450.0 * factor.powf(0.85);
-                                self.games_scroll_target =
-                                    (self.games_scroll_target + vel * dt).clamp(0.0, max_scroll_x);
-                                self.games_scroll_animating = true;
-                                ctx.request_repaint();
-                            }
-                        }
-                    }
-
-                    if self.games_scroll_animating {
-                        let diff = self.games_scroll_target - self.games_scroll_pos;
-                        if diff.abs() < 0.5 {
-                            self.games_scroll_pos = self.games_scroll_target;
-                            self.games_scroll_animating = false;
-                        } else {
-                            let alpha = 1.0 - (-18.0 * dt).exp();
-                            self.games_scroll_pos += diff * alpha;
-                            ctx.request_repaint();
-                        }
-                    }
-
-                    let mut sa = egui::ScrollArea::horizontal()
-                        .id_salt("games_bar_scroll")
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-                    if self.games_scroll_animating {
-                        sa = sa.horizontal_scroll_offset(self.games_scroll_pos);
-                    }
-                    let sa_out = sa.show(&mut games_ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.add_space(zoom_pad);
-                            ui.horizontal(|ui| {
-                                ui.add_space(12.0);
-                                ui.spacing_mut().item_spacing.x = game_gap;
-                                if let Some(drag) = self
-                                    .drag_state
-                                    .as_ref()
-                                    .filter(|d| d.section == FocusSection::Games)
-                                {
-                                    if !games.is_empty() {
-                                        let dst = drag
-                                            .hover_target_idx
-                                            .unwrap_or(drag.src_idx)
-                                            .min(games.len() - 1);
-                                        let origin = ui.cursor().min;
-                                        let ph_rect = Rect::from_min_size(
-                                            Pos2::new(
-                                                origin.x + (dst as f32) * (cover_w + game_gap),
-                                                origin.y,
-                                            ),
-                                            Vec2::new(cover_w, cover_h),
-                                        );
-                                        let ph_round =
-                                            (self.config.settings.icon_roundness as f32 / 100.0)
-                                                * 26.0;
-                                        ui.painter().rect(
-                                            ph_rect,
-                                            Rounding::same(ph_round),
-                                            Color32::from_rgba_premultiplied(44, 48, 58, 92),
-                                            Stroke::new(1.5_f32, premul_white(95)),
-                                        );
-                                    }
-                                }
-                                for (idx, game) in games.iter().enumerate() {
-                                    self.paint_game_tile(ui, ctx, games_area, idx, game, cover_w, cover_h);
-                                }
-                                ui.add_space(16.0);
-                            });
-                        });
-                    });
-                    if !self.games_scroll_animating {
-                        self.games_scroll_pos = sa_out.state.offset.x;
-                        self.games_scroll_target = sa_out.state.offset.x;
-                    }
-                } else {
-                    let total_rows = ((games.len() + cols_per_row - 1) / cols_per_row).max(1);
-                    let content_h = zoom_pad * 2.0 + (total_rows as f32) * (cover_h + 40.0);
-                    let max_scroll_y = (content_h - games_area.height()).max(0.0);
-
-                    if !wants_modal_level
-                        && max_scroll_y > 0.5
-                        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| games_area.contains(p))
-                    {
-                        let raw_y = ctx.input(|i| i.raw_scroll_delta.y);
-                        if raw_y.abs() > 0.01 {
-                            self.pad_scroll_pending = false;
+                        let zone = 150.0_f32.min(games_area.width() * 0.25);
+                        if ptr.x < games_area.min.x + zone {
+                            let factor =
+                                ((games_area.min.x + zone - ptr.x) / zone).clamp(0.0, 1.0);
+                            let vel = 1450.0 * factor.powf(0.85);
                             self.games_scroll_target =
-                                (self.games_scroll_target - raw_y * 3.4).clamp(0.0, max_scroll_y);
+                                (self.games_scroll_target - vel * dt).clamp(0.0, max_scroll_x);
                             self.games_scroll_animating = true;
-                        }
-                    }
-
-                    if max_scroll_y > 0.5
-                        && self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Games)
-                    {
-                        if let Some(ptr) =
-                            ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
-                        {
-                            let zone = 90.0_f32.min(games_area.height() * 0.25);
-                            if ptr.y < games_area.min.y + zone {
-                                let factor =
-                                    ((games_area.min.y + zone - ptr.y) / zone).clamp(0.0, 1.0);
-                                let vel = 950.0 * factor.powf(0.85);
-                                self.games_scroll_target =
-                                    (self.games_scroll_target - vel * dt).clamp(0.0, max_scroll_y);
-                                self.games_scroll_animating = true;
-                                ctx.request_repaint();
-                            } else if ptr.y > games_area.max.y - zone {
-                                let factor =
-                                    ((ptr.y - (games_area.max.y - zone)) / zone).clamp(0.0, 1.0);
-                                let vel = 950.0 * factor.powf(0.85);
-                                self.games_scroll_target =
-                                    (self.games_scroll_target + vel * dt).clamp(0.0, max_scroll_y);
-                                self.games_scroll_animating = true;
-                                ctx.request_repaint();
-                            }
-                        }
-                    }
-
-                    if self.games_scroll_animating {
-                        let diff = self.games_scroll_target - self.games_scroll_pos;
-                        if diff.abs() < 0.5 {
-                            self.games_scroll_pos = self.games_scroll_target;
-                            self.games_scroll_animating = false;
-                        } else {
-                            let alpha = 1.0 - (-18.0 * dt).exp();
-                            self.games_scroll_pos += diff * alpha;
+                            self.games_scroll_apply = true;
+                            ctx.request_repaint();
+                        } else if ptr.x > games_area.max.x - zone {
+                            let factor =
+                                ((ptr.x - (games_area.max.x - zone)) / zone).clamp(0.0, 1.0);
+                            let vel = 1450.0 * factor.powf(0.85);
+                            self.games_scroll_target =
+                                (self.games_scroll_target + vel * dt).clamp(0.0, max_scroll_x);
+                            self.games_scroll_animating = true;
+                            self.games_scroll_apply = true;
                             ctx.request_repaint();
                         }
                     }
+                }
 
-                    let mut sa = egui::ScrollArea::vertical()
-                        .id_salt("games_grid_scroll")
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-                    if self.games_scroll_animating {
-                        sa = sa.vertical_scroll_offset(self.games_scroll_pos);
+                let mut apply_game_offset = self.games_scroll_apply;
+                if self.games_scroll_animating {
+                    apply_game_offset = true;
+                    let diff = self.games_scroll_target - self.games_scroll_pos;
+                    if diff.abs() < 0.35 {
+                        self.games_scroll_pos = self.games_scroll_target;
+                        self.games_scroll_animating = false;
+                        self.games_scroll_apply = false;
+                    } else {
+                        let alpha = 1.0 - (-18.0 * dt).exp();
+                        self.games_scroll_pos += diff * alpha;
+                        ctx.request_repaint();
                     }
-                    let sa_out = sa.show(&mut games_ui, |ui| {
+                }
+
+                let games_fade = HorizontalFade::from_strip(
+                    games_area,
+                    self.games_scroll_pos,
+                    max_scroll_x,
+                    56.0 + side_pad,
+                );
+
+                let mut sa = egui::ScrollArea::horizontal()
+                    .id_salt("games_bar_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                if apply_game_offset {
+                    sa = sa.horizontal_scroll_offset(self.games_scroll_pos);
+                }
+                let sa_out = sa.show(&mut games_ui, |ui| {
+                    ui.vertical(|ui| {
                         ui.add_space(zoom_pad);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 14.0;
+                        let mut deferred_paints: Vec<DeferredGameTilePaint> =
+                            Vec::with_capacity(games.len());
+                        ui.horizontal(|ui| {
+                            ui.add_space(side_pad);
+                            ui.spacing_mut().item_spacing.x = game_gap;
                             if let Some(drag) = self
                                 .drag_state
                                 .as_ref()
@@ -1992,42 +2678,76 @@ impl eframe::App for KokoApp {
                                         .hover_target_idx
                                         .unwrap_or(drag.src_idx)
                                         .min(games.len() - 1);
-                                    let v_origin = ui.cursor().min;
-                                    let row = dst / cols_per_row;
-                                    let col = dst % cols_per_row;
+                                    let origin = ui.cursor().min;
                                     let ph_rect = Rect::from_min_size(
                                         Pos2::new(
-                                            v_origin.x + 12.0 + (col as f32) * (cover_w + game_gap),
-                                            v_origin.y + (row as f32) * (cover_h + 40.0),
+                                            origin.x + (dst as f32) * (cover_w + game_gap),
+                                            origin.y,
                                         ),
                                         Vec2::new(cover_w, cover_h),
                                     );
                                     let ph_round =
                                         (self.config.settings.icon_roundness as f32 / 100.0) * 26.0;
-                                    ui.painter().rect(
+                                    paint_rounded_rect_faded(
+                                        ui.painter(),
                                         ph_rect,
-                                        Rounding::same(ph_round),
+                                        ph_round,
                                         Color32::from_rgba_premultiplied(44, 48, 58, 92),
+                                        games_fade,
+                                    );
+                                    paint_rounded_stroke_faded(
+                                        ui.painter(),
+                                        ph_rect,
+                                        ph_round,
                                         Stroke::new(1.5_f32, premul_white(95)),
+                                        games_fade,
                                     );
                                 }
                             }
-                            for (row_idx, chunk) in games.chunks(cols_per_row).enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(12.0);
-                                    ui.spacing_mut().item_spacing.x = game_gap;
-                                    for (col_idx, game) in chunk.iter().enumerate() {
-                                        let idx = row_idx * cols_per_row + col_idx;
-                                        self.paint_game_tile(ui, ctx, games_area, idx, game, cover_w, cover_h);
-                                    }
-                                });
+                            for (idx, game) in games.iter().enumerate() {
+                                if let Some(dp) = self.collect_game_tile(
+                                    ui,
+                                    ctx,
+                                    games_area,
+                                    idx,
+                                    game,
+                                    cover_w,
+                                    cover_h,
+                                ) {
+                                    deferred_paints.push(dp);
+                                }
                             }
+                            ui.add_space(side_pad);
                         });
+
+                        // Paint non-hovered covers first, then elevated/hovered/focused covers on top
+                        let mut order: Vec<usize> = (0..deferred_paints.len()).collect();
+                        order.sort_by(|&a, &b| {
+                            let pa = &deferred_paints[a];
+                            let pb = &deferred_paints[b];
+                            let ea = pa.hov_t > 0.01 || pa.focused || pa.pad_grabbed;
+                            let eb = pb.hov_t > 0.01 || pb.focused || pb.pad_grabbed;
+                            ea.cmp(&eb)
+                                .then_with(|| pa.pad_grabbed.cmp(&pb.pad_grabbed))
+                                .then_with(|| pa.focused.cmp(&pb.focused))
+                                .then_with(|| pa.hov_t.total_cmp(&pb.hov_t))
+                                .then_with(|| pa.idx.cmp(&pb.idx))
+                        });
+                        for &oi in &order {
+                            let dp = &deferred_paints[oi];
+                            self.paint_deferred_game_tile(ui, dp, games_fade);
+                        }
                     });
-                    if !self.games_scroll_animating {
-                        self.games_scroll_pos = sa_out.state.offset.y;
-                        self.games_scroll_target = sa_out.state.offset.y;
-                    }
+                });
+                let new_game_max =
+                    (sa_out.content_size.x - sa_out.inner_rect.width()).max(0.0);
+                if (new_game_max - self.games_scroll_max).abs() > 0.5 {
+                    ctx.request_repaint();
+                }
+                self.games_scroll_max = new_game_max;
+                if !apply_game_offset {
+                    self.games_scroll_pos = sa_out.state.offset.x;
+                    self.games_scroll_target = sa_out.state.offset.x;
                 }
             });
 
@@ -2147,16 +2867,125 @@ impl eframe::App for KokoApp {
         let live_status = self.live_engine.status();
         let job_was_active = self.settings_ui.job_rx.is_some();
         let modal_was_open = self.settings_ui.edit_modal.is_some();
-        let settings_changed = self.settings_ui.show(
-            ctx,
-            &mut self.config,
-            &self.paths,
-            self.weather.as_ref(),
-            dark_mode,
-            self.windows_dark,
-            settings_accent,
-            &live_status,
+        let wants_settings_vp = self.settings_ui.open
+            || self.settings_ui.add_choice_open
+            || self.settings_ui.edit_modal.is_some()
+            || self.settings_ui.picker_modal.is_some();
+
+        let prev_vp_key = (
+            self.settings_ui.open,
+            self.settings_ui.add_choice_open,
+            self.settings_ui.edit_modal.is_some(),
+            self.settings_ui.picker_modal.is_some(),
         );
+        let mut settings_changed = false;
+        if wants_settings_vp {
+            let (vp_title, vp_size): (&'static str, Vec2) = if self.settings_ui.open {
+                ("Koko Settings", Vec2::new(720.0, 520.0))
+            } else if let Some(picker) = &self.settings_ui.picker_modal {
+                (picker.title(), Vec2::new(660.0, 490.0))
+            } else if let Some(modal) = &self.settings_ui.edit_modal {
+                let t = if modal.is_game {
+                    "Configure Game"
+                } else {
+                    "Configure Application"
+                };
+                (t, Vec2::new(560.0, if modal.is_game { 356.0 } else { 274.0 }))
+            } else {
+                ("Add to Koko", Vec2::new(370.0, 182.0))
+            };
+
+            let just_opened = !self.settings_vp_open;
+            let size_changed = self.settings_vp_size != vp_size;
+            let title_changed = self.settings_vp_title != vp_title;
+            if just_opened || title_changed {
+                self.settings_vp_dwm_applied = false;
+            }
+            let default_pos = screen.center() - vp_size * 0.5;
+            let vp_id = egui::ViewportId::from_hash_of("koko_settings_viewport");
+            let builder = egui::ViewportBuilder::default()
+                .with_title(vp_title)
+                .with_icon(std::sync::Arc::new(crate::build_koko_k_icon()))
+                .with_decorations(false)
+                .with_transparent(false)
+                .with_resizable(false)
+                .with_taskbar(true)
+                .with_window_level(egui::WindowLevel::Normal)
+                .with_inner_size(vp_size)
+                .with_position(default_pos);
+
+            let weather_snapshot = self.weather.clone();
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    self.settings_ui.open = false;
+                    self.settings_ui.add_choice_open = false;
+                    self.settings_ui.edit_modal = None;
+                    self.settings_ui.picker_modal = None;
+                    return;
+                }
+                if matches!(class, egui::ViewportClass::Embedded) {
+                    settings_changed = self.settings_ui.show(
+                        vp_ctx,
+                        &mut self.config,
+                        &self.paths,
+                        weather_snapshot.as_ref(),
+                        dark_mode,
+                        self.windows_dark,
+                        settings_accent,
+                        &live_status,
+                    );
+                } else {
+                    if just_opened {
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    if size_changed && !just_opened {
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vp_size));
+                    }
+                    if title_changed && !just_opened {
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Title(vp_title.to_string()));
+                    }
+                    settings_changed = self.settings_ui.show_in_viewport(
+                        vp_ctx,
+                        &mut self.config,
+                        &self.paths,
+                        weather_snapshot.as_ref(),
+                        dark_mode,
+                        self.windows_dark,
+                        settings_accent,
+                        &live_status,
+                    );
+                }
+            });
+            if !self.settings_vp_dwm_applied {
+                self.settings_vp_dwm_applied = apply_rounded_corners_by_title(vp_title);
+                if !self.settings_vp_dwm_applied {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+            }
+            self.settings_vp_open = true;
+            self.settings_vp_size = vp_size;
+            self.settings_vp_title = vp_title;
+            let next_vp_key = (
+                self.settings_ui.open,
+                self.settings_ui.add_choice_open,
+                self.settings_ui.edit_modal.is_some(),
+                self.settings_ui.picker_modal.is_some(),
+            );
+            if next_vp_key != prev_vp_key {
+                ctx.request_repaint();
+            }
+        } else {
+            self.settings_vp_open = false;
+            self.settings_vp_size = Vec2::ZERO;
+            self.settings_vp_title = "";
+            self.settings_vp_dwm_applied = false;
+            if self.settings_ui.poll_jobs(&mut self.config, &self.paths) {
+                let _ = self.config.save(&self.paths.config_file);
+                settings_changed = true;
+            }
+        }
+
         if (job_was_active && self.settings_ui.job_rx.is_none())
             || (modal_was_open && self.settings_ui.edit_modal.is_none())
         {
@@ -2178,15 +3007,20 @@ impl eframe::App for KokoApp {
         let repaint_ms = if self.sleeping {
             1000
         } else if self.drag_state.is_some()
+            || self.pad_reordering
+            || self.pad_a_hold_start.is_some()
             || self.games_scroll_animating
-            || self.apps_scroll_animating
+            || self.apps_scroll_animating.iter().any(|&a| a)
             || !self.game_visual_offsets.is_empty()
             || !self.app_visual_offsets.is_empty()
+            || !self.game_reveal_anims.is_empty()
             || !self.startup_done
             || self.hub_music_hover_until.is_some()
             || self.pad_preview_until.is_some()
         {
             16
+        } else if self.settings_ui.job_rx.is_some() || self.settings_ui.picker_modal.is_some() {
+            60
         } else if music_playing && self.config.settings.top_hub_enabled {
             110
         } else if music_grace_active {
@@ -2203,7 +3037,8 @@ impl eframe::App for KokoApp {
 }
 
 impl KokoApp {
-    fn paint_game_tile(
+    #[allow(clippy::too_many_arguments)]
+    fn collect_game_tile(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
@@ -2212,7 +3047,7 @@ impl KokoApp {
         game: &TileItem,
         cover_w: f32,
         cover_h: f32,
-    ) {
+    ) -> Option<DeferredGameTilePaint> {
         let focused = self.pad_focus == Some((FocusSection::Games, idx));
         let (slot_rect, resp) = ui.allocate_exact_size(
             Vec2::new(cover_w, cover_h + 26.0),
@@ -2230,7 +3065,6 @@ impl KokoApp {
             d.section == FocusSection::Games && d.name == game.name && d.path == game.path
         });
 
-
         if resp.drag_started_by(egui::PointerButton::Primary) && self.drag_state.is_none() {
             let grab_offset = ctx
                 .input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
@@ -2238,6 +3072,7 @@ impl KokoApp {
                 .unwrap_or(base_rect.size() * 0.5);
             self.drag_state = Some(DragReorderState {
                 section: FocusSection::Games,
+                src_row: 0,
                 src_idx: idx,
                 name: game.name.clone(),
                 path: game.path.clone(),
@@ -2245,103 +3080,47 @@ impl KokoApp {
                 ghost_app: None,
                 grab_offset,
                 card_size: base_rect.size(),
+                hover_target_row: 0,
                 hover_target_idx: Some(idx),
             });
             self.games_scroll_animating = false;
+            self.games_scroll_apply = false;
         }
 
+        let pad_grabbed = focused && self.pad_reordering;
         let hov_t = ctx.animate_bool(
             egui::Id::new(("game_hov", &game.path, &game.name)),
             (focused || resp.hovered()) && self.drag_state.is_none(),
         );
         let zoom_ratio = f32::from(self.config.settings.game_hover_zoom) / 100.0;
-        let scale = 1.0 + hov_t * zoom_ratio;
 
+        let anim_key = format!("{}|{}", game.name, game.path);
         let anim_offset = self
             .game_visual_offsets
-            .get(&format!("{}|{}", game.name, game.path))
+            .get(&anim_key)
             .copied()
             .unwrap_or(Vec2::ZERO);
 
-        let (game_alpha, game_dy) = self.startup_segment(0.22 + (idx.min(8) as f32) * 0.042, 0.44);
+        let (mut game_alpha, mut game_dy) =
+            self.startup_segment(0.22 + (idx.min(8) as f32) * 0.042, 0.44);
+        let mut rev_scale = 1.0_f32;
+        if let Some((t0, delay)) = self.game_reveal_anims.get(&anim_key) {
+            let raw = ((t0.elapsed().as_secs_f32() - *delay) / 0.28).clamp(0.0, 1.0);
+            let e = ease_out_cubic(raw);
+            game_alpha *= e;
+            game_dy += (1.0 - e) * 16.0;
+            rev_scale = 0.88 + 0.12 * e;
+        }
+
+        let scale = (1.0 + hov_t * zoom_ratio + if pad_grabbed { 0.035 } else { 0.0 }) * rev_scale;
+        let zoom_half_h = cover_h * zoom_ratio * 0.5;
+        let lift_y = hov_t * (zoom_half_h * 0.45 + 3.0) + if pad_grabbed { 8.0 } else { 0.0 };
         let draw_rect = Rect::from_center_size(
-            base_rect.center() + anim_offset + Vec2::new(0.0, game_dy) - Vec2::new(0.0, hov_t * 3.0),
+            base_rect.center() + anim_offset + Vec2::new(0.0, game_dy) - Vec2::new(0.0, lift_y),
             base_rect.size() * scale,
         );
         let round = (self.config.settings.icon_roundness as f32 / 100.0) * 26.0;
         let near_view = games_area.expand(cover_w * 1.4).intersects(slot_rect) || focused;
-
-        if game_alpha > 0.01 {
-            if is_dragged_src {
-                // Blank destination preview placeholder is painted at hover_target_idx before tiles.
-            } else {
-                let tex = if near_view {
-                    let raw_px =
-                        (cover_w * (1.0 + zoom_ratio) * ctx.pixels_per_point().max(1.0)).round();
-                    let target_w = ((((raw_px.max(1.0) as u32) + 31) / 32) * 32).clamp(320, 1280);
-                    self.load_game_texture(&game.icon, target_w)
-                } else {
-                    self.textures.get(&game.icon).and_then(|e| e.clone())
-                };
-                let has_cover = tex.is_some();
-                if let Some(t) = tex {
-                    egui::Image::new(egui::load::SizedTexture::new(t.id(), draw_rect.size()))
-                        .uv(cover_crop_uv(t.size(), draw_rect.size()))
-                        .rounding(Rounding::same(round))
-                        .tint(premul_white((game_alpha * 255.0).round() as u8))
-                        .paint_at(ui, draw_rect);
-                } else {
-                    ui.painter().rect_filled(
-                        draw_rect,
-                        Rounding::same(round),
-                        mul_alpha(Color32::from_rgba_premultiplied(28, 32, 42, 220), game_alpha),
-                    );
-                    ui.painter().text(
-                        draw_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        &game.name,
-                        FontId::proportional(14.0),
-                        mul_alpha(Color32::WHITE, game_alpha),
-                    );
-                }
-
-                // Only the dragged cover shows the accent border; other games remain normal.
-                let sync_accent = self.effective_accent(true);
-                if focused && self.drag_state.is_none() {
-                    ui.painter().rect_stroke(
-                        draw_rect,
-                        Rounding::same(round),
-                        Stroke::new(3.0_f32, mul_alpha(sync_accent, game_alpha)),
-                    );
-                } else if hov_t > 0.02 {
-                    ui.painter().rect_stroke(
-                        draw_rect,
-                        Rounding::same(round),
-                        Stroke::new(
-                            2.5_f32,
-                            mul_alpha(premul_white((hov_t * 255.0).round() as u8), game_alpha),
-                        ),
-                    );
-                } else if !has_cover {
-                    ui.painter().rect_stroke(
-                        draw_rect,
-                        Rounding::same(round),
-                        Stroke::new(1.0_f32, mul_alpha(premul_white(38), game_alpha)),
-                    );
-                }
-            }
-
-            if !is_dragged_src {
-                draw_shadowed_text(
-                    ui.painter(),
-                    Pos2::new(draw_rect.center().x, draw_rect.max.y + 7.0),
-                    egui::Align2::CENTER_TOP,
-                    &game.name,
-                    FontId::proportional(12.0),
-                    mul_alpha(premul_white(248), game_alpha),
-                );
-            }
-        }
 
         resp.context_menu(|ui| {
             if ui.button("Edit game (Name / Find cover)").clicked() {
@@ -2374,6 +3153,128 @@ impl KokoApp {
         if resp.clicked() && self.drag_state.is_none() {
             let _ = launch_target(&game.path);
             self.mark_game_launched(&game.name, &game.path);
+        }
+
+        if game_alpha <= 0.01 {
+            return None;
+        }
+
+        Some(DeferredGameTilePaint {
+            idx,
+            name: game.name.clone(),
+            icon: game.icon.clone(),
+            draw_rect,
+            round,
+            game_alpha,
+            hov_t,
+            focused,
+            pad_grabbed,
+            is_dragged_src,
+            near_view,
+            zoom_ratio,
+        })
+    }
+
+    fn paint_deferred_game_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        dp: &DeferredGameTilePaint,
+        fade: HorizontalFade,
+    ) {
+        let cover_w = dp.draw_rect.width() / (1.0 + dp.hov_t * dp.zoom_ratio).max(0.5);
+        if dp.pad_grabbed {
+            let s_rect = dp.draw_rect.translate(Vec2::new(0.0, 8.0)).expand(3.0);
+            paint_rounded_rect_faded(
+                ui.painter(),
+                s_rect,
+                dp.round + 3.0,
+                mul_alpha(Color32::from_rgba_premultiplied(0, 0, 0, 125), dp.game_alpha),
+                fade,
+            );
+        }
+
+        if !dp.is_dragged_src {
+            let tex = if dp.near_view {
+                let raw_px =
+                    (cover_w * (1.0 + dp.zoom_ratio) * ui.ctx().pixels_per_point().max(1.0)).round();
+                let target_w = ((((raw_px.max(1.0) as u32) + 31) / 32) * 32).clamp(320, 1280);
+                self.load_game_texture(&dp.icon, target_w)
+            } else {
+                self.textures.get(&dp.icon).and_then(|e| e.clone())
+            };
+            let has_cover = tex.is_some();
+            if let Some(t) = tex {
+                let uv = cover_crop_uv(t.size(), dp.draw_rect.size());
+                paint_rounded_image_faded(
+                    ui,
+                    t.id(),
+                    dp.draw_rect,
+                    uv,
+                    dp.round,
+                    premul_white((dp.game_alpha * 255.0).round() as u8),
+                    fade,
+                );
+            } else {
+                paint_rounded_rect_faded(
+                    ui.painter(),
+                    dp.draw_rect,
+                    dp.round,
+                    mul_alpha(Color32::from_rgba_premultiplied(28, 32, 42, 220), dp.game_alpha),
+                    fade,
+                );
+                draw_shadowed_text_faded(
+                    ui.painter(),
+                    dp.draw_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &dp.name,
+                    FontId::proportional(14.0),
+                    mul_alpha(Color32::WHITE, dp.game_alpha),
+                    fade,
+                );
+            }
+
+            let sync_accent = self.effective_accent(true);
+            if dp.focused && self.drag_state.is_none() {
+                paint_rounded_stroke_faded(
+                    ui.painter(),
+                    dp.draw_rect,
+                    dp.round,
+                    Stroke::new(
+                        if dp.pad_grabbed { 3.5_f32 } else { 3.0_f32 },
+                        mul_alpha(sync_accent, dp.game_alpha),
+                    ),
+                    fade,
+                );
+            } else if dp.hov_t > 0.02 {
+                paint_rounded_stroke_faded(
+                    ui.painter(),
+                    dp.draw_rect,
+                    dp.round,
+                    Stroke::new(
+                        2.5_f32,
+                        mul_alpha(premul_white((dp.hov_t * 255.0).round() as u8), dp.game_alpha),
+                    ),
+                    fade,
+                );
+            } else if !has_cover {
+                paint_rounded_stroke_faded(
+                    ui.painter(),
+                    dp.draw_rect,
+                    dp.round,
+                    Stroke::new(1.0_f32, mul_alpha(premul_white(38), dp.game_alpha)),
+                    fade,
+                );
+            }
+
+            draw_shadowed_text_faded(
+                ui.painter(),
+                Pos2::new(dp.draw_rect.center().x, dp.draw_rect.max.y + 7.0),
+                egui::Align2::CENTER_TOP,
+                &dp.name,
+                FontId::proportional(12.0),
+                mul_alpha(premul_white(248), dp.game_alpha),
+                fade,
+            );
         }
     }
 
@@ -2744,6 +3645,12 @@ impl KokoApp {
                     .paint_at(ui, icon_rect);
                     if resp.clicked() {
                         self.settings_ui.open = !self.settings_ui.open;
+                        if self.settings_ui.open {
+                            ctx.send_viewport_cmd_to(
+                                egui::ViewportId::from_hash_of("koko_settings_viewport"),
+                                egui::ViewportCommand::Focus,
+                            );
+                        }
                     }
                 }
             }
@@ -3350,12 +4257,28 @@ fn spawn_cover_loader(
     (req_tx, res_rx)
 }
 
+fn single_pad_dir(mask: u16) -> u16 {
+    if (mask & PAD_LEFT) != 0 {
+        PAD_LEFT
+    } else if (mask & PAD_RIGHT) != 0 {
+        PAD_RIGHT
+    } else if (mask & PAD_UP) != 0 {
+        PAD_UP
+    } else if (mask & PAD_DOWN) != 0 {
+        PAD_DOWN
+    } else {
+        0
+    }
+}
+
 fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<PadSnapshot> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut pad = XboxPad::default();
         let mut was_connected = false;
-        let mut prev_buttons = 0u16;
+        let mut stable_buttons = 0u16;
+        let mut prev_stable = 0u16;
+        let mut release_counts = [0u8; 16];
         let mut last_batt: Option<BatteryStatus> = None;
         let mut last_batt_poll = Instant::now() - Duration::from_secs(10);
 
@@ -3364,11 +4287,14 @@ fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<P
                 if was_connected {
                     pad = XboxPad::default();
                     was_connected = false;
-                    prev_buttons = 0;
+                    stable_buttons = 0;
+                    prev_stable = 0;
+                    release_counts = [0u8; 16];
                     last_batt = None;
                     let _ = tx.send(PadSnapshot {
                         connected: false,
                         buttons: 0,
+                        pressed_edges: 0,
                         battery: None,
                     });
                     ctx.request_repaint();
@@ -3381,26 +4307,51 @@ fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<P
                 None => {
                     if was_connected {
                         was_connected = false;
-                        prev_buttons = 0;
+                        stable_buttons = 0;
+                        prev_stable = 0;
+                        release_counts = [0u8; 16];
                         last_batt = None;
                         let _ = tx.send(PadSnapshot {
                             connected: false,
                             buttons: 0,
+                            pressed_edges: 0,
                             battery: None,
                         });
                         ctx.request_repaint();
                     }
                     thread::sleep(Duration::from_millis(850));
                 }
-                Some(buttons) => {
+                Some(raw_buttons) => {
                     let mut notify_ui = false;
+                    let mut pressed_edges = 0u16;
                     if !was_connected {
                         was_connected = true;
-                        prev_buttons = buttons;
+                        stable_buttons = raw_buttons;
+                        prev_stable = raw_buttons;
+                        release_counts = [0u8; 16];
                         last_batt = pad.battery_info();
                         last_batt_poll = Instant::now();
                         notify_ui = true;
                     } else {
+                        for bit_idx in 0..16 {
+                            let bit = 1u16 << bit_idx;
+                            if (raw_buttons & bit) != 0 {
+                                stable_buttons |= bit;
+                                release_counts[bit_idx] = 0;
+                            } else if (stable_buttons & bit) != 0 {
+                                release_counts[bit_idx] = release_counts[bit_idx].saturating_add(1);
+                                if release_counts[bit_idx] >= 2 {
+                                    stable_buttons &= !bit;
+                                    release_counts[bit_idx] = 0;
+                                }
+                            }
+                        }
+                        pressed_edges = stable_buttons & !prev_stable;
+                        if stable_buttons != prev_stable || stable_buttons != 0 {
+                            prev_stable = stable_buttons;
+                            notify_ui = true;
+                        }
+
                         let refresh_ms = if pad.battery_scan_settled() { 6000 } else { 350 };
                         if last_batt_poll.elapsed() >= Duration::from_millis(refresh_ms) {
                             last_batt_poll = Instant::now();
@@ -3410,20 +4361,17 @@ fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<P
                                 notify_ui = true;
                             }
                         }
-                        if buttons != prev_buttons || buttons != 0 {
-                            prev_buttons = buttons;
-                            notify_ui = true;
-                        }
                     }
                     if notify_ui {
                         let _ = tx.send(PadSnapshot {
                             connected: true,
-                            buttons,
+                            buttons: stable_buttons,
+                            pressed_edges,
                             battery: last_batt.clone(),
                         });
                         ctx.request_repaint();
                     }
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(16));
                 }
             }
         }
@@ -3754,6 +4702,408 @@ fn paint_vertical_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, u8)]
         mesh.indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+fn rounded_rect_polygon(rect: Rect, rounding: f32) -> Vec<Pos2> {
+    let r = rounding.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    if r < 0.5 {
+        return vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ];
+    }
+    let segs = 6usize;
+    let corners = [
+        (
+            Pos2::new(rect.min.x + r, rect.min.y + r),
+            std::f32::consts::PI,
+            std::f32::consts::PI * 1.5,
+        ),
+        (
+            Pos2::new(rect.max.x - r, rect.min.y + r),
+            std::f32::consts::PI * 1.5,
+            std::f32::consts::TAU,
+        ),
+        (
+            Pos2::new(rect.max.x - r, rect.max.y - r),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            Pos2::new(rect.min.x + r, rect.max.y - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+    ];
+    let mut pts: Vec<Pos2> = Vec::with_capacity(corners.len() * (segs + 1));
+    for (center, a0, a1) in corners {
+        for i in 0..=segs {
+            let a = a0 + (a1 - a0) * (i as f32 / segs as f32);
+            let p = Pos2::new(center.x + r * a.cos(), center.y + r * a.sin());
+            if pts.last().map_or(true, |prev: &Pos2| (*prev - p).length_sq() > 0.001) {
+                pts.push(p);
+            }
+        }
+    }
+    pts
+}
+
+fn clip_poly_x_range(poly: &[Pos2], x0: f32, x1: f32) -> Vec<Pos2> {
+    let clip_half = |pts: &[Pos2], keep_ge: bool, bound: f32| -> Vec<Pos2> {
+        if pts.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(pts.len() + 2);
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            let a_in = if keep_ge { a.x >= bound } else { a.x <= bound };
+            let b_in = if keep_ge { b.x >= bound } else { b.x <= bound };
+            if a_in != b_in && (b.x - a.x).abs() > 1e-6 {
+                let t = ((bound - a.x) / (b.x - a.x)).clamp(0.0, 1.0);
+                out.push(Pos2::new(bound, a.y + (b.y - a.y) * t));
+            }
+            if b_in {
+                out.push(b);
+            }
+        }
+        out
+    };
+    let s1 = clip_half(poly, true, x0);
+    clip_half(&s1, false, x1)
+}
+
+fn build_x_breakpoints(min_x: f32, max_x: f32, fade: HorizontalFade) -> Vec<f32> {
+    let start = min_x.max(fade.clip_min_x);
+    let end = max_x.min(fade.clip_max_x);
+    if end <= start + 0.1 {
+        return Vec::new();
+    }
+    let mut xs = vec![start, end];
+    if fade.left_strength > 0.001 {
+        let z0 = start.max(fade.clip_min_x);
+        let z1 = end.min(fade.left_end);
+        if z1 > z0 + 0.1 {
+            let steps = (((z1 - z0) / 8.0).ceil() as usize).clamp(1, 16);
+            for s in 1..=steps {
+                xs.push(z0 + (z1 - z0) * (s as f32 / steps as f32));
+            }
+        }
+    }
+    if fade.right_strength > 0.001 {
+        let z0 = start.max(fade.right_start);
+        let z1 = end.min(fade.clip_max_x);
+        if z1 > z0 + 0.1 {
+            let steps = (((z1 - z0) / 8.0).ceil() as usize).clamp(1, 16);
+            for s in 0..steps {
+                xs.push(z0 + (z1 - z0) * (s as f32 / steps as f32));
+            }
+        }
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.25);
+    xs
+}
+
+fn paint_rounded_mesh_faded(
+    painter: &egui::Painter,
+    tex_id: egui::TextureId,
+    rect: Rect,
+    uv_rect: Rect,
+    rounding: f32,
+    tint: Color32,
+    fade: HorizontalFade,
+) {
+    if rect.width() <= 0.5 || rect.height() <= 0.5 || tint.a() == 0 {
+        return;
+    }
+    if rect.max.x <= fade.clip_min_x || rect.min.x >= fade.clip_max_x {
+        return;
+    }
+    let xs = build_x_breakpoints(rect.min.x, rect.max.x, fade);
+    if xs.len() < 2 {
+        return;
+    }
+    let poly = rounded_rect_polygon(rect, rounding);
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.texture_id = tex_id;
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    for pair in xs.windows(2) {
+        let sub = clip_poly_x_range(&poly, pair[0], pair[1]);
+        if sub.len() < 3 {
+            continue;
+        }
+        let base = mesh.vertices.len() as u32;
+        for p in &sub {
+            let ux = ((p.x - rect.min.x) / w).clamp(0.0, 1.0);
+            let vy = ((p.y - rect.min.y) / h).clamp(0.0, 1.0);
+            let uv = Pos2::new(
+                uv_rect.min.x + (uv_rect.max.x - uv_rect.min.x) * ux,
+                uv_rect.min.y + (uv_rect.max.y - uv_rect.min.y) * vy,
+            );
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: *p,
+                uv,
+                color: mul_alpha(tint, fade.alpha_at(p.x)),
+            });
+        }
+        for k in 1..(sub.len() - 1) {
+            mesh.indices.extend_from_slice(&[
+                base,
+                base + k as u32,
+                base + (k + 1) as u32,
+            ]);
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+fn paint_rounded_rect_faded(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: f32,
+    fill: Color32,
+    fade: HorizontalFade,
+) {
+    if fill.a() == 0 {
+        return;
+    }
+    if fade.is_clear(rect.min.x, rect.max.x) {
+        painter.rect_filled(rect, Rounding::same(rounding), fill);
+        return;
+    }
+    let white_uv = Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV);
+    paint_rounded_mesh_faded(
+        painter,
+        egui::TextureId::default(),
+        rect,
+        white_uv,
+        rounding,
+        fill,
+        fade,
+    );
+}
+
+fn paint_rounded_image_faded(
+    ui: &mut egui::Ui,
+    tex_id: egui::TextureId,
+    rect: Rect,
+    uv_rect: Rect,
+    rounding: f32,
+    tint: Color32,
+    fade: HorizontalFade,
+) {
+    if fade.is_clear(rect.min.x, rect.max.x) {
+        egui::Image::new(egui::load::SizedTexture::new(tex_id, rect.size()))
+            .uv(uv_rect)
+            .rounding(Rounding::same(rounding))
+            .tint(tint)
+            .paint_at(ui, rect);
+        return;
+    }
+    paint_rounded_mesh_faded(ui.painter(), tex_id, rect, uv_rect, rounding, tint, fade);
+}
+
+fn paint_rounded_stroke_faded(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: f32,
+    stroke: Stroke,
+    fade: HorizontalFade,
+) {
+    if stroke.width <= 0.0 || stroke.color.a() == 0 {
+        return;
+    }
+    if fade.is_clear(rect.min.x - stroke.width, rect.max.x + stroke.width) {
+        painter.rect_stroke(rect, Rounding::same(rounding), stroke);
+        return;
+    }
+    if rect.max.x + stroke.width <= fade.clip_min_x || rect.min.x - stroke.width >= fade.clip_max_x {
+        return;
+    }
+    let hw = stroke.width * 0.5;
+    let outer_rect = rect.expand(hw);
+    let inner_rect = rect.shrink(hw);
+    let r_out = (rounding + hw).clamp(0.0, outer_rect.width().min(outer_rect.height()) * 0.5);
+    let r_in = (rounding - hw).max(0.0).clamp(0.0, inner_rect.width().min(inner_rect.height()) * 0.5);
+
+    let segs = 6usize;
+    let mut ring: Vec<(Pos2, Pos2)> = Vec::new();
+    let corners = [
+        (
+            Pos2::new(outer_rect.min.x + r_out, outer_rect.min.y + r_out),
+            Pos2::new(inner_rect.min.x + r_in, inner_rect.min.y + r_in),
+            std::f32::consts::PI,
+            std::f32::consts::PI * 1.5,
+        ),
+        (
+            Pos2::new(outer_rect.max.x - r_out, outer_rect.min.y + r_out),
+            Pos2::new(inner_rect.max.x - r_in, inner_rect.min.y + r_in),
+            std::f32::consts::PI * 1.5,
+            std::f32::consts::TAU,
+        ),
+        (
+            Pos2::new(outer_rect.max.x - r_out, outer_rect.max.y - r_out),
+            Pos2::new(inner_rect.max.x - r_in, inner_rect.max.y - r_in),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            Pos2::new(outer_rect.min.x + r_out, outer_rect.max.y - r_out),
+            Pos2::new(inner_rect.min.x + r_in, inner_rect.max.y - r_in),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+    ];
+    for (ci, &(co, ci_p, a0, a1)) in corners.iter().enumerate() {
+        for s in 0..=segs {
+            let a = a0 + (a1 - a0) * (s as f32 / segs as f32);
+            let po = Pos2::new(co.x + r_out * a.cos(), co.y + r_out * a.sin());
+            let pi = Pos2::new(ci_p.x + r_in * a.cos(), ci_p.y + r_in * a.sin());
+            ring.push((po, pi));
+        }
+        // Subdivide long top/bottom horizontal edges so alpha gradient is accurate
+        if ci == 0 || ci == 2 {
+            let next_c = corners[(ci + 1) % 4];
+            let next_a = next_c.2;
+            let o_start = ring.last().unwrap().0;
+            let i_start = ring.last().unwrap().1;
+            let o_end = Pos2::new(
+                next_c.0.x + r_out * next_a.cos(),
+                next_c.0.y + r_out * next_a.sin(),
+            );
+            let i_end = Pos2::new(
+                next_c.1.x + r_in * next_a.cos(),
+                next_c.1.y + r_in * next_a.sin(),
+            );
+            let span = (o_end.x - o_start.x).abs();
+            let steps = (span / 10.0).ceil() as usize;
+            if steps > 1 {
+                for k in 1..steps {
+                    let t = k as f32 / steps as f32;
+                    ring.push((o_start.lerp(o_end, t), i_start.lerp(i_end, t)));
+                }
+            }
+        }
+    }
+
+    let mut mesh = egui::epaint::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    let n = ring.len();
+    for (po, pi) in &ring {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: *po,
+            uv,
+            color: mul_alpha(stroke.color, fade.alpha_at(po.x)),
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: *pi,
+            uv,
+            color: mul_alpha(stroke.color, fade.alpha_at(pi.x)),
+        });
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let o0 = (i * 2) as u32;
+        let i0 = o0 + 1;
+        let o1 = (j * 2) as u32;
+        let i1 = o1 + 1;
+        mesh.indices.extend_from_slice(&[o0, o1, i1, o0, i1, i0]);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_horizontal_faded_line(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    fade: HorizontalFade,
+) {
+    if fade.is_clear(a.x.min(b.x), a.x.max(b.x)) {
+        painter.line_segment([a, b], stroke);
+        return;
+    }
+    let steps = (((b.x - a.x).abs() / 6.0).ceil() as usize).clamp(1, 24);
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
+        let p0 = a.lerp(b, t0);
+        let p1 = a.lerp(b, t1);
+        let alpha = fade.alpha_at((p0.x + p1.x) * 0.5);
+        if alpha > 0.01 {
+            painter.line_segment([p0, p1], Stroke::new(stroke.width, mul_alpha(stroke.color, alpha)));
+        }
+    }
+}
+
+fn draw_shadowed_text_faded(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: egui::Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    fade: HorizontalFade,
+) {
+    if fade.left_strength <= 0.001 && fade.right_strength <= 0.001 {
+        draw_shadowed_text(painter, pos, align, text, font, color);
+        return;
+    }
+    let total_w = painter
+        .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let min_x = match align.x() {
+        egui::Align::Min => pos.x,
+        egui::Align::Center => pos.x - total_w * 0.5,
+        egui::Align::Max => pos.x - total_w,
+    };
+    let max_x = min_x + total_w;
+    if fade.is_clear(min_x, max_x) {
+        draw_shadowed_text(painter, pos, align, text, font, color);
+        return;
+    }
+    if max_x <= fade.clip_min_x || min_x >= fade.clip_max_x {
+        return;
+    }
+    let ch_align = if align.y() == egui::Align::Center {
+        egui::Align2::LEFT_CENTER
+    } else {
+        egui::Align2::LEFT_TOP
+    };
+    for (byte_idx, ch) in text.char_indices() {
+        let end = byte_idx + ch.len_utf8();
+        let w_before = if byte_idx == 0 {
+            0.0
+        } else {
+            painter
+                .layout_no_wrap(text[..byte_idx].to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        };
+        let w_after = painter
+            .layout_no_wrap(text[..end].to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        let cx = min_x + (w_before + w_after) * 0.5;
+        let a = fade.alpha_at(cx);
+        if a > 0.01 {
+            draw_shadowed_text(
+                painter,
+                Pos2::new(min_x + w_before, pos.y),
+                ch_align,
+                &text[byte_idx..end],
+                font.clone(),
+                mul_alpha(color, a),
+            );
+        }
+    }
 }
 
 fn elide_text_to_width(painter: &egui::Painter, text: &str, font: &FontId, max_w: f32) -> String {

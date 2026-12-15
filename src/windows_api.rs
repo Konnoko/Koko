@@ -42,6 +42,16 @@ mod win_impl {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> HRESULT;
+    }
+
     #[link(name = "shell32")]
     extern "system" {
         fn SHGetImageList(
@@ -162,6 +172,27 @@ mod win_impl {
         } else {
             (0, 0, 0, 0)
         }
+    }
+
+    pub fn apply_rounded_corners_by_title(title: &str) -> bool {
+        unsafe {
+            let wtitle = to_wide(title);
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wtitle.as_ptr())) {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == GetCurrentProcessId() && !hwnd.0.is_null() {
+                    let pref: u32 = 2; // DWMWCP_ROUND (Windows 11)
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        33, // DWMWA_WINDOW_CORNER_PREFERENCE
+                        (&pref as *const u32).cast::<c_void>(),
+                        size_of::<u32>() as u32,
+                    );
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn set_taskbar_visible(visible: bool) {
@@ -388,6 +419,115 @@ mod win_impl {
             }
         }
         Ok(())
+    }
+
+
+    pub fn persist_shortcut_in_koko(src_path: &str, name: &str, shortcuts_dir: &Path) -> String {
+        let trimmed = src_path.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let low_raw = trimmed.to_ascii_lowercase();
+        if low_raw.starts_with("steam://") || low_raw.starts_with("shell:") {
+            return trimmed.to_string();
+        }
+        let expanded = expand_env_vars(trimmed);
+        let src = Path::new(&expanded);
+        if src.starts_with(shortcuts_dir) {
+            return expanded;
+        }
+        let _ = std::fs::create_dir_all(shortcuts_dir);
+
+        let fallback_stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Shortcut");
+        let raw_name = if name.trim().is_empty() {
+            fallback_stem
+        } else {
+            name.trim()
+        };
+        let safe_stem: String = raw_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .trim_end_matches('.')
+            .to_string();
+        let stem = if safe_stem.is_empty() { "Shortcut" } else { safe_stem.as_str() };
+
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if (ext == "lnk" || ext == "url") && src.is_file() {
+            let src_bytes = std::fs::read(src).ok();
+            let mut dest = shortcuts_dir.join(format!("{stem}.{ext}"));
+            let mut idx = 2u32;
+            while dest.exists() {
+                if let (Some(sb), Ok(db)) = (&src_bytes, std::fs::read(&dest)) {
+                    if *sb == db {
+                        return dest.to_string_lossy().into_owned();
+                    }
+                }
+                dest = shortcuts_dir.join(format!("{stem}_{idx}.{ext}"));
+                idx += 1;
+            }
+            if std::fs::copy(src, &dest).is_ok() {
+                return dest.to_string_lossy().into_owned();
+            }
+            return trimmed.to_string();
+        }
+
+        if !src.exists() {
+            return trimmed.to_string();
+        }
+
+        let mut dest = shortcuts_dir.join(format!("{stem}.lnk"));
+        let mut idx = 2u32;
+        while dest.exists() {
+            if let Some((existing_target, _, _)) = parse_lnk_binary(&dest) {
+                if existing_target.eq_ignore_ascii_case(&expanded) {
+                    return dest.to_string_lossy().into_owned();
+                }
+            }
+            dest = shortcuts_dir.join(format!("{stem}_{idx}.lnk"));
+            idx += 1;
+        }
+
+        let dest_str = dest.to_string_lossy().into_owned();
+        let q_dest = dest_str.replace('\'', "''");
+        let q_target = expanded.replace('\'', "''");
+        let work_dir = src
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("")
+            .replace('\'', "''");
+        let cmd = if work_dir.is_empty() {
+            format!(
+                "$sc=(New-Object -ComObject WScript.Shell).CreateShortcut('{q_dest}');                  $sc.TargetPath='{q_target}';                  $sc.IconLocation='{q_target},0';                  $sc.Save()"
+            )
+        } else {
+            format!(
+                "$sc=(New-Object -ComObject WScript.Shell).CreateShortcut('{q_dest}');                  $sc.TargetPath='{q_target}';                  $sc.WorkingDirectory='{work_dir}';                  $sc.IconLocation='{q_target},0';                  $sc.Save()"
+            )
+        };
+        let out = Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if out.is_ok_and(|o| o.status.success()) && dest.is_file() {
+            return dest_str;
+        }
+        trimmed.to_string()
     }
 
     pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
@@ -1040,6 +1180,7 @@ mod win_impl {
     pub fn trim_working_set() {}
     pub fn primary_monitor_overlay_bounds() -> Option<([f32; 2], [f32; 2])> { None }
     pub fn taskbar_work_insets_px() -> (i32, i32, i32, i32) { (0, 0, 0, 0) }
+    pub fn apply_rounded_corners_by_title(_title: &str) -> bool { true }
     pub fn set_taskbar_visible(_visible: bool) {}
     pub fn desktop_in_front() -> bool { true }
     pub fn is_fullscreen_busy() -> bool { false }
@@ -1053,6 +1194,9 @@ mod win_impl {
     pub fn is_windows_dark_theme() -> bool { false }
     pub fn current_windows_wallpaper_path() -> Option<PathBuf> { None }
     pub fn extract_file_icon_rgba(_target: &str) -> Option<(u32, u32, Vec<u8>)> { None }
+    pub fn persist_shortcut_in_koko(src_path: &str, _name: &str, _shortcuts_dir: &std::path::Path) -> String {
+        src_path.trim().to_string()
+    }
 }
 
 pub use win_impl::*;

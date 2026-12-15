@@ -151,8 +151,108 @@ fn build_windows_icon_res() -> Vec<u8> {
     }
 
     push_res_entry(&mut res, 14, 1, 0x1030, 0x0409, &group); // RT_GROUP_ICON = 14
+    let ver = build_rt_version_data();
+    push_res_entry(&mut res, 16, 1, 0x0030, 0x0409, &ver); // RT_VERSION = 16
     res
 }
+
+fn utf16_z(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((s.len() + 1) * 2);
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn pad4(buf: &mut Vec<u8>) {
+    while buf.len() % 4 != 0 {
+        buf.push(0);
+    }
+}
+
+fn build_ver_node(key: &str, w_type: u16, value: &[u8], value_len_field: u16, children: &[u8]) -> Vec<u8> {
+    let mut node = Vec::new();
+    node.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+    node.extend_from_slice(&value_len_field.to_le_bytes());
+    node.extend_from_slice(&w_type.to_le_bytes());
+    node.extend_from_slice(&utf16_z(key));
+    pad4(&mut node);
+    if !value.is_empty() {
+        node.extend_from_slice(value);
+        if !children.is_empty() {
+            pad4(&mut node);
+        }
+    }
+    if !children.is_empty() {
+        node.extend_from_slice(children);
+    }
+    let len = node.len() as u16;
+    node[0..2].copy_from_slice(&len.to_le_bytes());
+    node
+}
+
+fn build_ver_string(key: &str, val: &str) -> Vec<u8> {
+    let val_bytes = utf16_z(val);
+    let wchar_count = (val_bytes.len() / 2) as u16;
+    let mut node = build_ver_node(key, 1, &val_bytes, wchar_count, &[]);
+    pad4(&mut node);
+    node
+}
+
+fn build_rt_version_data() -> Vec<u8> {
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.0.0".to_string());
+    let mut parts = pkg_ver.split('.').filter_map(|s| s.parse::<u16>().ok());
+    let v_maj = parts.next().unwrap_or(2);
+    let v_min = parts.next().unwrap_or(0);
+    let v_pat = parts.next().unwrap_or(0);
+    let ver_ms = ((v_maj as u32) << 16) | (v_min as u32);
+    let ver_ls = (v_pat as u32) << 16;
+
+    // VS_FIXEDFILEINFO (52 bytes)
+    let mut ffi = Vec::with_capacity(52);
+    ffi.extend_from_slice(&0xFEEF04BDu32.to_le_bytes()); // dwSignature
+    ffi.extend_from_slice(&0x00010000u32.to_le_bytes()); // dwStrucVersion
+    ffi.extend_from_slice(&ver_ms.to_le_bytes());
+    ffi.extend_from_slice(&ver_ls.to_le_bytes());
+    ffi.extend_from_slice(&ver_ms.to_le_bytes());
+    ffi.extend_from_slice(&ver_ls.to_le_bytes());
+    ffi.extend_from_slice(&0x3Fu32.to_le_bytes()); // dwFileFlagsMask
+    ffi.extend_from_slice(&0u32.to_le_bytes()); // dwFileFlags
+    ffi.extend_from_slice(&0x00040004u32.to_le_bytes()); // VOS_NT_WINDOWS32
+    ffi.extend_from_slice(&0x00000001u32.to_le_bytes()); // VFT_APP
+    ffi.extend_from_slice(&0u32.to_le_bytes()); // dwFileSubtype
+    ffi.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateMS
+    ffi.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateLS
+
+    let mut str_entries = Vec::new();
+    for (k, v) in [
+        ("FileDescription", "Koko"),
+        ("ProductName", "Koko"),
+        ("InternalName", "Koko"),
+        ("OriginalFilename", "Koko.exe"),
+        ("FileVersion", pkg_ver.as_str()),
+        ("ProductVersion", pkg_ver.as_str()),
+    ] {
+        str_entries.extend_from_slice(&build_ver_string(k, v));
+    }
+    let mut string_table = build_ver_node("040904b0", 1, &[], 0, &str_entries);
+    pad4(&mut string_table);
+    let mut string_file_info = build_ver_node("StringFileInfo", 1, &[], 0, &string_table);
+    pad4(&mut string_file_info);
+
+    let trans_bytes = [0x09u8, 0x04, 0xB0, 0x04]; // 0x0409 (US English), 0x04B0 (Unicode)
+    let mut var_entry = build_ver_node("Translation", 0, &trans_bytes, 4, &[]);
+    pad4(&mut var_entry);
+    let var_file_info = build_ver_node("VarFileInfo", 1, &[], 0, &var_entry);
+
+    let mut children = Vec::new();
+    children.extend_from_slice(&string_file_info);
+    children.extend_from_slice(&var_file_info);
+
+    build_ver_node("VS_VERSION_INFO", 0, &ffi, ffi.len() as u16, &children)
+}
+
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

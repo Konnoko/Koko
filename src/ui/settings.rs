@@ -7,8 +7,11 @@ use crate::live_wallpaper::LiveStatus;
 use crate::steam::{fetch_steam_cover, import_new_steam_games};
 use crate::ui::onboarding::{CatalogPickerModal, PickerOutcome};
 use crate::weather::{weather_provider_label, WeatherData, WEATHER_PROVIDERS};
-use crate::windows_api::{discover_browsers, is_start_with_windows_enabled, set_start_with_windows};
-use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
+use crate::windows_api::{
+    discover_browsers, is_start_with_windows_enabled, persist_shortcut_in_koko,
+    set_start_with_windows,
+};
+use eframe::egui::{self, Color32, Rect, RichText, Rounding, Stroke, Vec2};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -127,7 +130,6 @@ pub struct OpaqueSettingsState {
     pub add_choice_open: bool,
     pub preview_controller_requested: bool,
     pub weather_refresh_requested: bool,
-    pub rerun_onboarding_requested: bool,
     pub quit_requested: bool,
 }
 
@@ -144,7 +146,6 @@ impl Default for OpaqueSettingsState {
             add_choice_open: false,
             preview_controller_requested: false,
             weather_refresh_requested: false,
-            rerun_onboarding_requested: false,
             quit_requested: false,
         }
     }
@@ -500,86 +501,15 @@ impl OpaqueSettingsState {
             .fixed_size(Vec2::new(720.0, 520.0))
             .frame(opaque_frame(pal))
             .show(ctx, |ui| {
-                if !self.status_banner.is_empty() {
-                    egui::Frame::none()
-                        .fill(pal.banner_fill)
-                        .stroke(Stroke::new(1.0_f32, pal.banner_border))
-                        .rounding(Rounding::same(7.0))
-                        .inner_margin(egui::Margin::symmetric(12.0, 7.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&self.status_banner)
-                                        .size(12.0)
-                                        .color(pal.banner_ink),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Dismiss").clicked() {
-                                            self.status_banner.clear();
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(8.0);
-                }
-
-                ui.horizontal_top(|ui| {
-                    egui::Frame::none()
-                        .fill(pal.sidebar_fill)
-                        .stroke(Stroke::new(1.0_f32, pal.sidebar_border))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(egui::Margin::same(8.0))
-                        .show(ui, |ui| {
-                            ui.set_width(158.0);
-                            ui.set_min_height(446.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 5.0;
-                                for tab in SettingsTab::ALL {
-                                    let selected = self.tab == tab;
-                                    let fill = if selected {
-                                        pal.accent
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    let fg = if selected { pal.accent_ink } else { pal.ink };
-                                    let btn = egui::Button::new(
-                                        RichText::new(tab.label()).size(13.0).color(fg),
-                                    )
-                                    .fill(fill)
-                                    .stroke(Stroke::NONE)
-                                    .rounding(Rounding::same(7.0))
-                                    .min_size(Vec2::new(158.0, 31.0));
-                                    if ui.add(btn).clicked() {
-                                        self.tab = tab;
-                                    }
-                                }
-                            });
-                        });
-
-                    ui.add_space(10.0);
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings_pane_scroll")
-                        .max_height(462.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(500.0);
-                                changed |= self.render_tab_body(
-                                    ui,
-                                    pal,
-                                    config,
-                                    paths,
-                                    weather,
-                                    windows_dark,
-                                    live_status,
-                                );
-                            });
-                        });
-                });
+                changed |= self.render_settings_contents(
+                    ui,
+                    pal,
+                    config,
+                    paths,
+                    weather,
+                    windows_dark,
+                    live_status,
+                );
             });
             self.open = open_flag;
         }
@@ -599,35 +529,7 @@ impl OpaqueSettingsState {
             .fixed_size(Vec2::new(370.0, 154.0))
             .frame(opaque_frame(pal))
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("What would you like to add?")
-                            .strong()
-                            .color(pal.ink),
-                    );
-                    ui.add_space(10.0);
-                    if ui
-                        .add_sized(
-                            Vec2::new(334.0, 36.0),
-                            egui::Button::new("Application or Browser (.exe / .lnk)"),
-                        )
-                        .clicked()
-                    {
-                        self.edit_modal = Some(EditTileModal::new_app());
-                        self.add_choice_open = false;
-                    }
-                    ui.add_space(6.0);
-                    if ui
-                        .add_sized(
-                            Vec2::new(334.0, 36.0),
-                            egui::Button::new("Non-Steam Game (Riot, Epic, Emulator, .exe)"),
-                        )
-                        .clicked()
-                    {
-                        self.edit_modal = Some(EditTileModal::new_game(None));
-                        self.add_choice_open = false;
-                    }
-                });
+                self.render_add_choice_contents(ui, pal);
             });
             if !open {
                 self.add_choice_open = false;
@@ -638,44 +540,98 @@ impl OpaqueSettingsState {
             changed |= self.render_edit_modal(ctx, config, paths, &visuals, pal);
         }
 
-        if let Some(picker) = &mut self.picker_modal {
-            match picker.show(ctx, pal) {
-                PickerOutcome::None => {}
-                PickerOutcome::Cancelled => {
-                    self.picker_modal = None;
+        if self.picker_modal.is_some() {
+            self.render_picker_modal(ctx, pal, false);
+        }
+
+        ctx.set_style(prev_style);
+
+        if changed {
+            let _ = config.save(&paths.config_file);
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_in_viewport(
+        &mut self,
+        ctx: &egui::Context,
+        config: &mut LauncherConfig,
+        paths: &AppPaths,
+        weather: Option<&WeatherData>,
+        dark_mode: bool,
+        windows_dark: bool,
+        accent: Color32,
+        live_status: &LiveStatus,
+    ) -> bool {
+        let mut changed = self.poll_jobs(config, paths);
+
+        let pal = ThemePalette::build(dark_mode, accent);
+        let visuals = settings_visuals(pal);
+        let prev_style = apply_settings_style(
+            ctx,
+            pal,
+            Vec2::new(8.0, 7.0),
+            Vec2::new(10.0, 5.0),
+        );
+
+        if self.open {
+            let mut close_clicked = false;
+            render_viewport_shell(ctx, pal, "Koko Settings", &mut close_clicked, |ui| {
+                changed |= self.render_settings_contents(
+                    ui,
+                    pal,
+                    config,
+                    paths,
+                    weather,
+                    windows_dark,
+                    live_status,
+                );
+            });
+            if close_clicked {
+                self.open = false;
+            }
+
+            if self.add_choice_open {
+                let mut open = self.add_choice_open;
+                egui::Window::new(
+                    RichText::new("Add to Koko")
+                        .size(15.0)
+                        .strong()
+                        .color(pal.ink),
+                )
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(370.0, 154.0))
+                .frame(opaque_frame(pal))
+                .show(ctx, |ui| {
+                    self.render_add_choice_contents(ui, pal);
+                });
+                if !open {
+                    self.add_choice_open = false;
                 }
-                PickerOutcome::Picked {
-                    name,
-                    path,
-                    preview_image,
-                } => {
-                    if let Some(modal) = &mut self.edit_modal {
-                        modal.name = name;
-                        modal.path = path;
-                        if modal.is_game && !preview_image.is_empty() {
-                            modal.icon = preview_image;
-                            modal.status =
-                                "Selected with cover artwork — click Save to apply.".to_string();
-                        }
-                    }
-                    self.picker_modal = None;
-                }
-                PickerOutcome::RequestBrowseFile => {
-                    self.picker_modal = None;
-                    if let Some(picked) = rfd::FileDialog::new()
-                        .add_filter("Executables & Shortcuts", &["exe", "lnk", "bat", "url"])
-                        .pick_file()
-                    {
-                        if let Some(modal) = &mut self.edit_modal {
-                            if modal.name.trim().is_empty() {
-                                if let Some(stem) = picked.file_stem().and_then(|s| s.to_str()) {
-                                    modal.name = stem.to_string();
-                                }
-                            }
-                            modal.path = picked.to_string_lossy().into_owned();
-                        }
-                    }
-                }
+            }
+
+            if self.edit_modal.is_some() {
+                changed |= self.render_edit_modal(ctx, config, paths, &visuals, pal);
+            }
+
+            if self.picker_modal.is_some() {
+                self.render_picker_modal(ctx, pal, false);
+            }
+        } else if self.picker_modal.is_some() {
+            self.render_picker_modal(ctx, pal, true);
+        } else if self.edit_modal.is_some() {
+            changed |= self.render_edit_modal_viewport(ctx, config, paths, &visuals, pal);
+        } else if self.add_choice_open {
+            let mut close_clicked = false;
+            render_viewport_shell(ctx, pal, "Add to Koko", &mut close_clicked, |ui| {
+                self.render_add_choice_contents(ui, pal);
+            });
+            if close_clicked {
+                self.add_choice_open = false;
             }
         }
 
@@ -685,6 +641,193 @@ impl OpaqueSettingsState {
             let _ = config.save(&paths.config_file);
         }
         changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_settings_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        config: &mut LauncherConfig,
+        paths: &AppPaths,
+        weather: Option<&WeatherData>,
+        windows_dark: bool,
+        live_status: &LiveStatus,
+    ) -> bool {
+        let mut changed = false;
+        if !self.status_banner.is_empty() {
+            egui::Frame::none()
+                .fill(pal.banner_fill)
+                .stroke(Stroke::new(1.0_f32, pal.banner_border))
+                .rounding(Rounding::same(7.0))
+                .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&self.status_banner)
+                                .size(12.0)
+                                .color(pal.banner_ink),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.small_button("Dismiss").clicked() {
+                                    self.status_banner.clear();
+                                }
+                            },
+                        );
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
+        let pane_h = ui.available_height().clamp(240.0, 462.0);
+        let side_h = (pane_h - 16.0).clamp(220.0, 446.0);
+        ui.horizontal_top(|ui| {
+            egui::Frame::none()
+                .fill(pal.sidebar_fill)
+                .stroke(Stroke::new(1.0_f32, pal.sidebar_border))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(egui::Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_width(158.0);
+                    ui.set_min_height(side_h);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        for tab in SettingsTab::ALL {
+                            let selected = self.tab == tab;
+                            let fill = if selected {
+                                pal.accent
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if selected { pal.accent_ink } else { pal.ink };
+                            let btn = egui::Button::new(
+                                RichText::new(tab.label()).size(13.0).color(fg),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(7.0))
+                            .min_size(Vec2::new(158.0, 31.0));
+                            if ui.add(btn).clicked() {
+                                self.tab = tab;
+                            }
+                        }
+                    });
+                });
+
+            ui.add_space(10.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("settings_pane_scroll")
+                .max_height(pane_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(500.0);
+                        changed |= self.render_tab_body(
+                            ui,
+                            pal,
+                            config,
+                            paths,
+                            weather,
+                            windows_dark,
+                            live_status,
+                        );
+                    });
+                });
+        });
+        changed
+    }
+
+    fn render_add_choice_contents(&mut self, ui: &mut egui::Ui, pal: ThemePalette) {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("What would you like to add?")
+                    .strong()
+                    .color(pal.ink),
+            );
+            ui.add_space(10.0);
+            if ui
+                .add_sized(
+                    Vec2::new(334.0, 36.0),
+                    egui::Button::new("Application or Browser (.exe / .lnk)"),
+                )
+                .clicked()
+            {
+                self.edit_modal = Some(EditTileModal::new_app());
+                self.add_choice_open = false;
+            }
+            ui.add_space(6.0);
+            if ui
+                .add_sized(
+                    Vec2::new(334.0, 36.0),
+                    egui::Button::new("Non-Steam Game (Riot, Epic, Emulator, .exe)"),
+                )
+                .clicked()
+            {
+                self.edit_modal = Some(EditTileModal::new_game(None));
+                self.add_choice_open = false;
+            }
+        });
+    }
+
+    fn render_picker_modal(&mut self, ctx: &egui::Context, pal: ThemePalette, in_viewport: bool) {
+        let Some(picker) = &mut self.picker_modal else {
+            return;
+        };
+        let outcome = if in_viewport {
+            let mut out = PickerOutcome::None;
+            let mut close_clicked = false;
+            let title = picker.title();
+            render_viewport_shell(ctx, pal, title, &mut close_clicked, |ui| {
+                out = picker.show_contents(ui, ctx, pal);
+            });
+            if close_clicked && matches!(out, PickerOutcome::None) {
+                out = PickerOutcome::Cancelled;
+            }
+            out
+        } else {
+            picker.show(ctx, pal)
+        };
+        match outcome {
+            PickerOutcome::None => {}
+            PickerOutcome::Cancelled => {
+                self.picker_modal = None;
+            }
+            PickerOutcome::Picked {
+                name,
+                path,
+                preview_image,
+            } => {
+                if let Some(modal) = &mut self.edit_modal {
+                    modal.name = name;
+                    modal.path = path;
+                    if modal.is_game && !preview_image.is_empty() {
+                        modal.icon = preview_image;
+                        modal.status =
+                            "Selected with cover artwork — click Save to apply.".to_string();
+                    }
+                }
+                self.picker_modal = None;
+            }
+            PickerOutcome::RequestBrowseFile => {
+                self.picker_modal = None;
+                if let Some(picked) = rfd::FileDialog::new()
+                    .add_filter("Executables & Shortcuts", &["exe", "lnk", "bat", "url"])
+                    .pick_file()
+                {
+                    if let Some(modal) = &mut self.edit_modal {
+                        if modal.name.trim().is_empty() {
+                            if let Some(stem) = picked.file_stem().and_then(|s| s.to_str()) {
+                                modal.name = stem.to_string();
+                            }
+                        }
+                        modal.path = picked.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -719,7 +862,7 @@ impl OpaqueSettingsState {
                     changed |= ui
                         .checkbox(
                             &mut s.eco_sleep_enabled,
-                            "Eco sleep mode during fullscreen games",
+                            "Pause launcher during fullscreen apps & games",
                         )
                         .changed();
                     changed |= ui
@@ -755,10 +898,7 @@ impl OpaqueSettingsState {
                         {
                             self.quit_requested = true;
                         }
-                        if ui.button("Run Welcome Setup…").clicked() {
-                            self.rerun_onboarding_requested = true;
-                            self.open = false;
-                        }
+
                     });
                 });
             }
@@ -942,7 +1082,7 @@ impl OpaqueSettingsState {
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut s.live_wallpaper_path)
-                                    .hint_text("Select .mp4 / .webm / .mkv (e.g. moewalls.com)")
+                                    .hint_text("Select .mp4 / .webm / .mkv")
                                     .desired_width(265.0),
                             )
                             .changed()
@@ -1138,6 +1278,12 @@ impl OpaqueSettingsState {
                                 .text("Hover zoom (px)"),
                         )
                         .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut s.app_two_rows,
+                            "Dual application rows",
+                        )
+                        .changed();
                 });
 
                 section_card(ui, pal, "ICON STYLE & BACKDROP", |ui| {
@@ -1212,17 +1358,6 @@ impl OpaqueSettingsState {
                                 .text("Hover zoom (%)"),
                         )
                         .changed();
-                    ui.horizontal(|ui| {
-                        ui.label("Grid rows:");
-                        for (mode, label) in
-                            [(0u8, "Auto"), (1, "1 Row"), (2, "2 Rows"), (3, "3 Rows")]
-                        {
-                            if choice_chip(ui, pal, s.game_grid_rows == mode, label).clicked() {
-                                s.game_grid_rows = mode;
-                                changed = true;
-                            }
-                        }
-                    });
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut s.game_visible_limit, 0..=30)
@@ -1461,6 +1596,14 @@ impl OpaqueSettingsState {
                             "Play controller connection & focus sounds",
                         )
                         .changed();
+                    ui.add_enabled_ui(s.controller_enabled, |ui| {
+                        changed |= ui
+                            .checkbox(
+                                &mut s.controller_reorder_enabled,
+                                "Hold 'A' button to reorder games in the Games bar",
+                            )
+                            .changed();
+                    });
                 });
 
                 section_card(ui, pal, "STATUS & INDICATORS", |ui| {
@@ -1573,6 +1716,29 @@ impl OpaqueSettingsState {
         visuals: &egui::Visuals,
         pal: ThemePalette,
     ) -> bool {
+        self.render_edit_modal_inner(ctx, config, paths, visuals, pal, false)
+    }
+
+    fn render_edit_modal_viewport(
+        &mut self,
+        ctx: &egui::Context,
+        config: &mut LauncherConfig,
+        paths: &AppPaths,
+        visuals: &egui::Visuals,
+        pal: ThemePalette,
+    ) -> bool {
+        self.render_edit_modal_inner(ctx, config, paths, visuals, pal, true)
+    }
+
+    fn render_edit_modal_inner(
+        &mut self,
+        ctx: &egui::Context,
+        config: &mut LauncherConfig,
+        paths: &AppPaths,
+        visuals: &egui::Visuals,
+        pal: ThemePalette,
+        in_viewport: bool,
+    ) -> bool {
         let mut changed = false;
         let mut close_modal = false;
         let mut save_modal = false;
@@ -1588,17 +1754,11 @@ impl OpaqueSettingsState {
         } else {
             "Configure Application"
         };
-        egui::Window::new(RichText::new(title).size(15.0).strong().color(pal.ink))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(560.0, if is_game { 336.0 } else { 252.0 }))
-            .frame(opaque_frame(pal))
-            .show(ctx, |ui| {
-                ui.set_style(egui::Style {
-                    visuals: visuals.clone(),
-                    ..Default::default()
-                });
+        let draw_body = |ui: &mut egui::Ui| {
+            ui.set_style(egui::Style {
+                visuals: visuals.clone(),
+                ..Default::default()
+            });
 
                 ui.horizontal(|ui| {
                     ui.label("Path:");
@@ -1741,7 +1901,23 @@ impl OpaqueSettingsState {
                         }
                     });
                 });
-            });
+        };
+
+        if in_viewport {
+            let mut close_clicked = false;
+            render_viewport_shell(ctx, pal, title, &mut close_clicked, draw_body);
+            if close_clicked {
+                close_modal = true;
+            }
+        } else {
+            egui::Window::new(RichText::new(title).size(15.0).strong().color(pal.ink))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(560.0, if is_game { 336.0 } else { 252.0 }))
+                .frame(opaque_frame(pal))
+                .show(ctx, draw_body);
+        }
 
         if open_picker {
             self.picker_modal = Some(CatalogPickerModal::new(is_game));
@@ -1754,6 +1930,8 @@ impl OpaqueSettingsState {
                 } else {
                     modal.name.trim().to_string()
                 };
+                let stored_path =
+                    persist_shortcut_in_koko(modal.path.trim(), &name, &paths.shortcuts_dir);
                 let dest_dir = if modal.is_game {
                     &paths.custom_covers_dir
                 } else {
@@ -1772,12 +1950,22 @@ impl OpaqueSettingsState {
                 } else {
                     None
                 };
+                let existing_row = if modal.is_game {
+                    0
+                } else {
+                    modal
+                        .edit_index
+                        .and_then(|i| config.apps.get(i))
+                        .map(|a| a.row)
+                        .unwrap_or(0)
+                };
                 let item = TileItem {
                     name,
-                    path: modal.path.trim().to_string(),
+                    path: stored_path,
                     icon: stored_icon,
                     hidden: false,
                     last_played: existing_lp,
+                    row: existing_row,
                 };
                 if modal.is_game {
                     if let Some(idx) = modal.edit_index {
@@ -1801,4 +1989,93 @@ impl OpaqueSettingsState {
         }
         changed
     }
+}
+
+fn render_viewport_shell(
+    ctx: &egui::Context,
+    pal: ThemePalette,
+    title: &str,
+    close_clicked: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none().fill(pal.window_fill))
+        .show(ctx, |ui| {
+            let full_rect = ui.max_rect();
+            ui.painter().rect_filled(full_rect, Rounding::ZERO, pal.window_fill);
+            ui.painter().rect_stroke(
+                full_rect.shrink(0.5),
+                Rounding::ZERO,
+                Stroke::new(1.0_f32, pal.window_border),
+            );
+            let inner_rect = full_rect.shrink(16.0);
+            let mut body_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            let header_h = 26.0;
+            let (header_rect, _) = body_ui.allocate_exact_size(
+                Vec2::new(inner_rect.width(), header_h),
+                egui::Sense::hover(),
+            );
+            let close_rect = Rect::from_center_size(
+                egui::Pos2::new(header_rect.max.x - 12.0, header_rect.center().y),
+                Vec2::splat(22.0),
+            );
+            let drag_rect = Rect::from_min_max(
+                header_rect.min,
+                egui::Pos2::new((close_rect.min.x - 6.0).max(header_rect.min.x + 1.0), header_rect.max.y),
+            );
+            let drag_resp = body_ui.interact(
+                drag_rect,
+                egui::Id::new(("koko_vp_drag", title)),
+                egui::Sense::click_and_drag(),
+            );
+            if drag_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            body_ui.painter().text(
+                header_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                title,
+                egui::FontId::proportional(15.0),
+                pal.ink,
+            );
+            let close_resp = body_ui.interact(
+                close_rect,
+                egui::Id::new(("koko_vp_close", title)),
+                egui::Sense::click(),
+            );
+            if close_resp.hovered() {
+                body_ui.painter().rect_filled(
+                    close_rect,
+                    Rounding::same(5.0),
+                    pal.chip_idle_fill,
+                );
+            }
+            let x_col = if close_resp.hovered() { pal.ink } else { pal.muted_ink };
+            let c = close_rect.center();
+            let d = 4.5_f32;
+            body_ui.painter().line_segment(
+                [egui::Pos2::new(c.x - d, c.y - d), egui::Pos2::new(c.x + d, c.y + d)],
+                Stroke::new(1.5_f32, x_col),
+            );
+            body_ui.painter().line_segment(
+                [egui::Pos2::new(c.x - d, c.y + d), egui::Pos2::new(c.x + d, c.y - d)],
+                Stroke::new(1.5_f32, x_col),
+            );
+            if close_resp.clicked() {
+                *close_clicked = true;
+            }
+            body_ui.painter().line_segment(
+                [
+                    egui::Pos2::new(header_rect.min.x, header_rect.max.y + 3.0),
+                    egui::Pos2::new(header_rect.max.x, header_rect.max.y + 3.0),
+                ],
+                Stroke::new(1.0_f32, pal.card_border),
+            );
+            body_ui.add_space(8.0);
+            add_contents(&mut body_ui);
+        });
 }

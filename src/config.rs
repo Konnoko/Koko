@@ -12,10 +12,16 @@ pub struct TileItem {
     pub hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_played: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub row: u8,
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,10 +136,12 @@ pub struct LauncherSettings {
     pub app_hover_zoom: u16,
     pub app_icon_style: IconColorStyle,
     pub app_icon_glass_bg: bool,
+    pub app_two_rows: bool,
 
     // Games
     pub game_cover_width: u16,
     pub game_hover_zoom: u16,
+    #[allow(dead_code)]
     pub game_grid_rows: u8,
     pub game_visible_limit: u16,
 
@@ -157,6 +165,7 @@ pub struct LauncherSettings {
     pub controller_battery_enabled: bool,
     pub controller_usb_indicator: bool,
     pub controller_sound_enabled: bool,
+    pub controller_reorder_enabled: bool,
 }
 
 impl Default for LauncherSettings {
@@ -190,6 +199,7 @@ impl Default for LauncherSettings {
             app_hover_zoom: 10,
             app_icon_style: IconColorStyle::Color,
             app_icon_glass_bg: false,
+            app_two_rows: false,
             game_cover_width: 300,
             game_hover_zoom: 5,
             game_grid_rows: 1,
@@ -209,6 +219,7 @@ impl Default for LauncherSettings {
             controller_battery_enabled: true,
             controller_usb_indicator: true,
             controller_sound_enabled: true,
+            controller_reorder_enabled: true,
         }
     }
 }
@@ -226,6 +237,7 @@ pub struct AppPaths {
     pub covers_dir: PathBuf,
     pub custom_covers_dir: PathBuf,
     pub icons_dir: PathBuf,
+    pub shortcuts_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -236,14 +248,17 @@ impl AppPaths {
         let covers_dir = data_dir.join("covers");
         let custom_covers_dir = data_dir.join("custom_covers");
         let icons_dir = data_dir.join("icons");
+        let shortcuts_dir = data_dir.join("Shortcuts");
         let _ = fs::create_dir_all(&covers_dir);
         let _ = fs::create_dir_all(&custom_covers_dir);
         let _ = fs::create_dir_all(&icons_dir);
+        let _ = fs::create_dir_all(&shortcuts_dir);
         Self {
             config_file: data_dir.join("tiles_config.json"),
             covers_dir,
             custom_covers_dir,
             icons_dir,
+            shortcuts_dir,
         }
     }
 }

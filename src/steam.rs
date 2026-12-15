@@ -444,6 +444,7 @@ pub fn import_new_steam_games(existing: &[TileItem], covers_dir: &Path) -> Steam
             icon,
             hidden: false,
             last_played: None,
+            row: 0,
         });
     }
 

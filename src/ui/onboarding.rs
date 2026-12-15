@@ -1,5 +1,5 @@
 use crate::catalog::{scan_steam_catalog, scan_system_catalog, CatalogItem, CatalogKind};
-use crate::config::{AppPaths, LauncherConfig, SettingsTheme, SurfaceStyle, TileItem};
+use crate::config::{AppPaths, LauncherConfig, SettingsTheme, TileItem};
 use crate::steam::fetch_steam_cover;
 use crate::ui::settings::{
     accent_button, apply_settings_style, choice_chip, opaque_frame, secondary_button,
@@ -119,7 +119,6 @@ fn decode_catalog_visual(path: &str, preview_image: &str, is_cover: bool) -> Opt
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerFilter {
-    Games,
     Applications,
     All,
 }
@@ -150,7 +149,7 @@ impl CatalogPickerModal {
         Self {
             for_game,
             filter: if for_game {
-                PickerFilter::Games
+                PickerFilter::All
             } else {
                 PickerFilter::Applications
             },
@@ -172,7 +171,22 @@ impl CatalogPickerModal {
             let ctx_bg = ctx.clone();
             thread::spawn(move || {
                 let mut all = scan_system_catalog();
-                all.extend(scan_steam_catalog());
+                let mut seen_names: HashSet<String> = all
+                    .iter()
+                    .map(|i| i.name.trim().to_ascii_lowercase())
+                    .collect();
+                let mut seen_paths: HashSet<String> = all
+                    .iter()
+                    .map(|i| i.path.trim().to_ascii_lowercase())
+                    .collect();
+                for item in scan_steam_catalog() {
+                    let nk = item.name.trim().to_ascii_lowercase();
+                    let pk = item.path.trim().to_ascii_lowercase();
+                    if !nk.is_empty() && !pk.is_empty() && seen_paths.insert(pk) && seen_names.insert(nk) {
+                        all.push(item);
+                    }
+                }
+                all.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
                 let _ = tx.send(all);
                 ctx_bg.request_repaint();
             });
@@ -189,16 +203,18 @@ impl CatalogPickerModal {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, pal: ThemePalette) -> PickerOutcome {
-        self.ensure_started(ctx);
-
-        let mut outcome = PickerOutcome::None;
-        let mut open = true;
-        let title = if self.for_game {
+    pub fn title(&self) -> &'static str {
+        if self.for_game {
             "Pick Installed Game or Shortcut"
         } else {
             "Pick Installed Application or Shortcut"
-        };
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, pal: ThemePalette) -> PickerOutcome {
+        let mut outcome = PickerOutcome::None;
+        let mut open = true;
+        let title = self.title();
 
         egui::Window::new(RichText::new(title).size(15.0).strong().color(pal.ink))
             .open(&mut open)
@@ -208,29 +224,52 @@ impl CatalogPickerModal {
             .fixed_size(Vec2::new(660.0, 470.0))
             .frame(opaque_frame(pal))
             .show(ctx, |ui| {
+                outcome = self.show_contents(ui, ctx, pal);
+            });
+
+        if !open && matches!(outcome, PickerOutcome::None) {
+            outcome = PickerOutcome::Cancelled;
+        }
+        outcome
+    }
+
+    pub fn show_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: ThemePalette,
+    ) -> PickerOutcome {
+        self.ensure_started(ctx);
+        let mut outcome = PickerOutcome::None;
+        {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)
                             .hint_text("Search programs, games, or shortcuts…")
                             .desired_width(250.0),
                     );
-                    if choice_chip(ui, pal, self.filter == PickerFilter::Games, "Games").clicked() {
-                        self.filter = PickerFilter::Games;
-                    }
-                    if choice_chip(
-                        ui,
-                        pal,
-                        self.filter == PickerFilter::Applications,
-                        "Programs",
-                    )
-                    .clicked()
-                    {
-                        self.filter = PickerFilter::Applications;
-                    }
-                    if choice_chip(ui, pal, self.filter == PickerFilter::All, "All Shortcuts")
-                        .clicked()
-                    {
+                    if self.for_game {
                         self.filter = PickerFilter::All;
+                        let _ = choice_chip(ui, pal, true, "All Shortcuts");
+                        if secondary_button(ui, pal, "Browse File...").clicked() {
+                            outcome = PickerOutcome::RequestBrowseFile;
+                        }
+                    } else {
+                        if choice_chip(
+                            ui,
+                            pal,
+                            self.filter == PickerFilter::Applications,
+                            "Programs",
+                        )
+                        .clicked()
+                        {
+                            self.filter = PickerFilter::Applications;
+                        }
+                        if choice_chip(ui, pal, self.filter == PickerFilter::All, "All Shortcuts")
+                            .clicked()
+                        {
+                            self.filter = PickerFilter::All;
+                        }
                     }
                 });
                 ui.add_space(8.0);
@@ -252,12 +291,6 @@ impl CatalogPickerModal {
                         .iter()
                         .filter(|item| {
                             let kind_ok = match self.filter {
-                                PickerFilter::Games => {
-                                    matches!(
-                                        item.kind,
-                                        CatalogKind::NonSteamGame | CatalogKind::SteamGame
-                                    )
-                                }
                                 PickerFilter::Applications => {
                                     item.kind == CatalogKind::Application
                                 }
@@ -277,7 +310,7 @@ impl CatalogPickerModal {
 
                     egui::ScrollArea::vertical()
                         .id_salt("catalog_picker_scroll")
-                        .max_height(352.0)
+                        .max_height((ui.available_height() - 46.0).clamp(160.0, 352.0))
                         .show(ui, |ui| {
                             if filtered.is_empty() {
                                 ui.add_space(60.0);
@@ -317,10 +350,6 @@ impl CatalogPickerModal {
                         }
                     });
                 });
-            });
-
-        if !open && matches!(outcome, PickerOutcome::None) {
-            outcome = PickerOutcome::Cancelled;
         }
         outcome
     }
@@ -350,7 +379,6 @@ pub struct OnboardingWizard {
     selected_apps: HashSet<String>,
     system_rx: Option<Receiver<Vec<CatalogItem>>>,
 
-    show_all_for_games: bool,
     search_games: String,
     search_apps: String,
     visuals: Option<CatalogVisualCache>,
@@ -376,7 +404,6 @@ impl OnboardingWizard {
             selected_non_steam: HashSet::new(),
             selected_apps: HashSet::new(),
             system_rx: None,
-            show_all_for_games: false,
             search_games: String::new(),
             search_apps: String::new(),
             visuals: None,
@@ -692,7 +719,7 @@ impl OnboardingWizard {
                             .color(pal.ink),
                     );
                     ui.label(
-                        RichText::new("Pick Epic, Riot, GOG, or desktop game shortcuts — or browse manually if a game isn't listed.")
+                        RichText::new("Select shortcuts from All Shortcuts or browse manually for a game file.")
                             .size(12.5)
                             .color(pal.muted_ink),
                     );
@@ -701,18 +728,11 @@ impl OnboardingWizard {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search_games)
-                                .hint_text("Filter games or shortcuts…")
-                                .desired_width(220.0),
+                                .hint_text("Filter shortcuts…")
+                                .desired_width(260.0),
                         );
-                        if choice_chip(ui, pal, !self.show_all_for_games, "Detected Games").clicked()
-                        {
-                            self.show_all_for_games = false;
-                        }
-                        if choice_chip(ui, pal, self.show_all_for_games, "All Shortcuts").clicked()
-                        {
-                            self.show_all_for_games = true;
-                        }
-                        if secondary_button(ui, pal, "Browse file...").clicked() {
+                        let _ = choice_chip(ui, pal, true, "All Shortcuts");
+                        if secondary_button(ui, pal, "Browse File...").clicked() {
                             if let Some(picked) = rfd::FileDialog::new()
                                 .add_filter("Games & Shortcuts", &["exe", "lnk", "url", "bat"])
                                 .pick_file()
@@ -723,7 +743,17 @@ impl OnboardingWizard {
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("Game")
                                     .to_string();
-                                if !self.system_items.iter().any(|i| i.path == path_str) {
+                                let existing_path = self
+                                    .system_items
+                                    .iter()
+                                    .find(|i| {
+                                        i.path.eq_ignore_ascii_case(&path_str)
+                                            || i.name.eq_ignore_ascii_case(&name)
+                                    })
+                                    .map(|i| i.path.clone());
+                                let select_key = if let Some(ep) = existing_path {
+                                    ep
+                                } else {
                                     self.system_items.insert(
                                         0,
                                         CatalogItem {
@@ -734,8 +764,9 @@ impl OnboardingWizard {
                                             source: "Selected".to_string(),
                                         },
                                     );
-                                }
-                                self.selected_non_steam.insert(path_str);
+                                    path_str
+                                };
+                                self.selected_non_steam.insert(select_key);
                             }
                         }
                     });
@@ -746,20 +777,14 @@ impl OnboardingWizard {
                             ui.add_space(110.0);
                             ui.spinner();
                             ui.add_space(8.0);
-                            ui.label(RichText::new("Scanning installed games & shortcuts…").color(pal.muted_ink));
+                            ui.label(RichText::new("Scanning installed shortcuts…").color(pal.muted_ink));
                         });
                     } else {
                         let q = self.search_games.trim().to_ascii_lowercase();
                         let list: Vec<CatalogItem> = self
                             .system_items
                             .iter()
-                            .filter(|i| {
-                                let kind_ok = self.show_all_for_games
-                                    || i.kind == CatalogKind::NonSteamGame
-                                    || self.selected_non_steam.contains(&i.path);
-                                kind_ok
-                                    && (q.is_empty() || i.name.to_ascii_lowercase().contains(&q))
-                            })
+                            .filter(|i| q.is_empty() || i.name.to_ascii_lowercase().contains(&q))
                             .cloned()
                             .collect();
 
@@ -772,7 +797,7 @@ impl OnboardingWizard {
                                     ui.vertical_centered(|ui| {
                                         ui.label(
                                             RichText::new(
-                                                "No extra game shortcuts auto-detected. Switch to 'All Shortcuts' or click 'Browse file…'.",
+                                                "No matching shortcuts found. Click 'Browse File...' to add a game manually.",
                                             )
                                             .color(pal.muted_ink),
                                         );
@@ -853,7 +878,17 @@ impl OnboardingWizard {
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("App")
                                     .to_string();
-                                if !self.system_items.iter().any(|i| i.path == path_str) {
+                                let existing_path = self
+                                    .system_items
+                                    .iter()
+                                    .find(|i| {
+                                        i.path.eq_ignore_ascii_case(&path_str)
+                                            || i.name.eq_ignore_ascii_case(&name)
+                                    })
+                                    .map(|i| i.path.clone());
+                                let select_key = if let Some(ep) = existing_path {
+                                    ep
+                                } else {
                                     self.system_items.insert(
                                         0,
                                         CatalogItem {
@@ -864,8 +899,9 @@ impl OnboardingWizard {
                                             source: "Selected".to_string(),
                                         },
                                     );
-                                }
-                                self.selected_apps.insert(path_str);
+                                    path_str
+                                };
+                                self.selected_apps.insert(select_key);
                             }
                         }
                     });
@@ -945,7 +981,7 @@ impl OnboardingWizard {
                             .color(pal.ink),
                     );
                     ui.label(
-                        RichText::new("Adjust your colors, surface style, and desktop layout. Everything previews live and can be changed anytime in Settings.")
+                        RichText::new("Choose your theme and accent color. Layout, dock, and wallpaper options are available anytime in Settings.")
                             .size(12.5)
                             .color(pal.muted_ink),
                     );
@@ -1021,84 +1057,6 @@ impl OnboardingWizard {
                                 }
                             });
 
-                            section_card(ui, pal, "SURFACE STYLE & HUB", |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Visual style:");
-                                    for (style, label) in [
-                                        (SurfaceStyle::FrostedAcrylic, "Frosted Acrylic"),
-                                        (SurfaceStyle::SolidMatte, "Solid Matte"),
-                                    ] {
-                                        if choice_chip(ui, pal, s.surface_style == style, label).clicked() {
-                                            s.surface_style = style;
-                                        }
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                ui.checkbox(&mut s.top_hub_enabled, "Enable Top Center Hub bar");
-                                ui.checkbox(
-                                    &mut s.app_icon_glass_bg,
-                                    "Apply glass card backdrop behind application icons",
-                                );
-                            });
-
-                            section_card(ui, pal, "DESKTOP OVERLAY & LIVE WALLPAPER", |ui| {
-                                ui.add(
-                                    egui::Slider::new(&mut s.bg_brightness, -85..=50)
-                                        .text("Background brightness"),
-                                );
-                                ui.add(
-                                    egui::Slider::new(&mut s.ui_clarity, 0..=100)
-                                        .text("Interface scrim clarity (%)"),
-                                );
-                                ui.add(
-                                    egui::Slider::new(&mut s.taskbar_distance, 0..=300)
-                                        .text("Distance from taskbar (px)"),
-                                );
-                                ui.add(
-                                    egui::Slider::new(&mut s.icon_roundness, 0..=100)
-                                        .text("Icon corner curvature (%)"),
-                                );
-                                ui.add_space(4.0);
-                                let mut show_sep = !s.hide_separator;
-                                if ui
-                                    .checkbox(
-                                        &mut show_sep,
-                                        "Show divider line between Applications and Games",
-                                    )
-                                    .changed()
-                                {
-                                    s.hide_separator = !show_sep;
-                                }
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label("Live Wallpaper:");
-                                    if secondary_button(ui, pal, "Choose video…").clicked() {
-                                        if let Some(picked) = rfd::FileDialog::new()
-                                            .add_filter("Videos", &["mp4", "webm", "mkv", "mov", "avi", "wmv"])
-                                            .pick_file()
-                                        {
-                                            s.live_wallpaper_path =
-                                                picked.to_string_lossy().into_owned();
-                                            s.live_wallpaper_enabled = true;
-                                        }
-                                    }
-                                    if !s.live_wallpaper_path.is_empty() {
-                                        if small_secondary_button(ui, pal, "Disable").clicked() {
-                                            s.live_wallpaper_enabled = false;
-                                            s.live_wallpaper_path.clear();
-                                        }
-                                        let file_label = Path::new(&s.live_wallpaper_path)
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or(&s.live_wallpaper_path);
-                                        ui.label(
-                                            RichText::new(file_label)
-                                                .size(11.5)
-                                                .color(pal.muted_ink),
-                                        );
-                                    }
-                                });
-                            });
                         });
 
                     let foot_pad = (ui.available_height() - 36.0).max(10.0);
@@ -1156,21 +1114,28 @@ impl OnboardingWizard {
                         icon,
                         hidden: false,
                         last_played: None,
+                        row: 0,
                     });
                 }
             }
 
             for item in &self.system_items {
-                if self.selected_non_steam.contains(&item.path)
-                    && existing_game_paths.insert(item.path.to_ascii_lowercase())
-                {
-                    config.steam_games.push(TileItem {
-                        name: item.name.clone(),
-                        path: item.path.clone(),
-                        icon: String::new(),
-                        hidden: false,
-                        last_played: None,
-                    });
+                if self.selected_non_steam.contains(&item.path) {
+                    let stored_path = crate::windows_api::persist_shortcut_in_koko(
+                        &item.path,
+                        &item.name,
+                        &paths.shortcuts_dir,
+                    );
+                    if existing_game_paths.insert(stored_path.to_ascii_lowercase()) {
+                        config.steam_games.push(TileItem {
+                            name: item.name.clone(),
+                            path: stored_path,
+                            icon: String::new(),
+                            hidden: false,
+                            last_played: None,
+                            row: 0,
+                        });
+                    }
                 }
             }
 
@@ -1180,16 +1145,22 @@ impl OnboardingWizard {
                 .map(|a| a.path.to_ascii_lowercase())
                 .collect();
             for item in &self.system_items {
-                if self.selected_apps.contains(&item.path)
-                    && existing_app_paths.insert(item.path.to_ascii_lowercase())
-                {
-                    config.apps.push(TileItem {
-                        name: item.name.clone(),
-                        path: item.path.clone(),
-                        icon: String::new(),
-                        hidden: false,
-                        last_played: None,
-                    });
+                if self.selected_apps.contains(&item.path) {
+                    let stored_path = crate::windows_api::persist_shortcut_in_koko(
+                        &item.path,
+                        &item.name,
+                        &paths.shortcuts_dir,
+                    );
+                    if existing_app_paths.insert(stored_path.to_ascii_lowercase()) {
+                        config.apps.push(TileItem {
+                            name: item.name.clone(),
+                            path: stored_path,
+                            icon: String::new(),
+                            hidden: false,
+                            last_played: None,
+                            row: 0,
+                        });
+                    }
                 }
             }
 

@@ -102,15 +102,17 @@ pub fn scan_steam_catalog() -> Vec<CatalogItem> {
 
 pub fn scan_system_catalog() -> Vec<CatalogItem> {
     let mut items: Vec<CatalogItem> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
 
     let mut push_unique = |item: CatalogItem| {
-        let k = format!(
-            "{}|{}",
-            item.name.trim().to_ascii_lowercase(),
-            item.path.trim().to_ascii_lowercase()
-        );
-        if !item.name.trim().is_empty() && !item.path.trim().is_empty() && seen_keys.insert(k) {
+        let name_key = item.name.trim().to_ascii_lowercase();
+        let path_key = item.path.trim().to_ascii_lowercase();
+        if !name_key.is_empty()
+            && !path_key.is_empty()
+            && seen_paths.insert(path_key)
+            && seen_names.insert(name_key)
+        {
             items.push(item);
         }
     };
@@ -357,43 +359,20 @@ fn collect_shortcuts_recursive(
         }
 
         let full_str = p.to_string_lossy().into_owned();
-        let path_low = full_str.to_ascii_lowercase();
 
-        // Skip Steam .url shortcuts if already managed by Steam auto-detection (keep them as NonSteam or skip? Skip duplicates of steam://rungameid/)
-        let url_body = if ext == "url" {
-            fs::read_to_string(&p).unwrap_or_default().to_ascii_lowercase()
-        } else {
-            String::new()
-        };
-        if url_body.contains("steam://rungameid/") {
-            continue;
+        // Skip Steam .url shortcuts already handled by Steam library scan
+        if ext == "url" {
+            let url_body = fs::read_to_string(&p).unwrap_or_default().to_ascii_lowercase();
+            if url_body.contains("steam://rungameid/") {
+                continue;
+            }
         }
-
-        let is_game_shortcut = url_body.contains("com.epicgames.launcher://")
-            || url_body.contains("uplay://")
-            || url_body.contains("battlenet://")
-            || url_body.contains("origin://")
-            || url_body.contains("xbox://")
-            || url_body.contains("gog://")
-            || path_low.contains(r"\games\")
-            || path_low.contains("riot games")
-            || path_low.contains("valorant")
-            || path_low.contains("league of legends")
-            || path_low.contains("genshin")
-            || path_low.contains("honkai")
-            || path_low.contains("wuthering")
-            || path_low.contains("minecraft")
-            || path_low.contains("roblox");
 
         push(CatalogItem {
             name: stem,
             path: full_str,
             preview_image: String::new(),
-            kind: if is_game_shortcut {
-                CatalogKind::NonSteamGame
-            } else {
-                CatalogKind::Application
-            },
+            kind: CatalogKind::Application,
             source: source_label.to_string(),
         });
     }

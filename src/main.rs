@@ -65,7 +65,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-fn build_koko_k_icon() -> egui::IconData {
+pub(crate) fn build_koko_k_icon() -> egui::IconData {
     const SZ: usize = 64;
     const SS: usize = 4;
 

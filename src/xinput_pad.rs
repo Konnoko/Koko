@@ -8,7 +8,8 @@ pub const PAD_RIGHT: u16 = 0x0008;
 pub const PAD_A: u16 = 0x1000;
 pub const PAD_B: u16 = 0x2000;
 pub const PAD_DIRECTIONS: u16 = PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT;
-const STICK_DEADZONE: i16 = 16_000;
+const STICK_ON: i16 = 18_500;
+const STICK_OFF: i16 = 11_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatteryStatus {
@@ -28,6 +29,7 @@ struct PnpCache {
 
 pub struct XboxPad {
     slots: Vec<u32>,
+    stick_dirs: [u16; 4],
     last_scan: Instant,
     cache: Arc<Mutex<PnpCache>>,
 }
@@ -36,6 +38,7 @@ impl Default for XboxPad {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
+            stick_dirs: [0; 4],
             last_scan: Instant::now() - Duration::from_secs(5),
             cache: Arc::new(Mutex::new(PnpCache::default())),
         }
@@ -80,16 +83,39 @@ impl XboxPad {
                 alive.push(slot);
                 let pad = state.Gamepad;
                 held |= pad.wButtons.0;
-                if pad.sThumbLX < -STICK_DEADZONE {
-                    held |= PAD_LEFT;
-                } else if pad.sThumbLX > STICK_DEADZONE {
-                    held |= PAD_RIGHT;
+                let s_idx = (slot as usize).min(3);
+                let prev_stick = self.stick_dirs[s_idx];
+                let mut stick = 0u16;
+                if (prev_stick & PAD_LEFT) != 0 {
+                    if pad.sThumbLX < -STICK_OFF {
+                        stick |= PAD_LEFT;
+                    }
+                } else if pad.sThumbLX < -STICK_ON {
+                    stick |= PAD_LEFT;
                 }
-                if pad.sThumbLY > STICK_DEADZONE {
-                    held |= PAD_UP;
-                } else if pad.sThumbLY < -STICK_DEADZONE {
-                    held |= PAD_DOWN;
+                if (prev_stick & PAD_RIGHT) != 0 {
+                    if pad.sThumbLX > STICK_OFF {
+                        stick |= PAD_RIGHT;
+                    }
+                } else if pad.sThumbLX > STICK_ON {
+                    stick |= PAD_RIGHT;
                 }
+                if (prev_stick & PAD_UP) != 0 {
+                    if pad.sThumbLY > STICK_OFF {
+                        stick |= PAD_UP;
+                    }
+                } else if pad.sThumbLY > STICK_ON {
+                    stick |= PAD_UP;
+                }
+                if (prev_stick & PAD_DOWN) != 0 {
+                    if pad.sThumbLY < -STICK_OFF {
+                        stick |= PAD_DOWN;
+                    }
+                } else if pad.sThumbLY < -STICK_ON {
+                    stick |= PAD_DOWN;
+                }
+                self.stick_dirs[s_idx] = stick;
+                held |= stick;
             }
             self.slots = alive;
             if self.slots.is_empty() {
