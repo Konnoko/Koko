@@ -5,7 +5,7 @@
 A clean, lightweight desktop launcher for Windows 11 with a bottom app & game dock, floating top hub, live video wallpapers, and gamepad support for your games library.
 
 ![Windows 11](https://img.shields.io/badge/Windows-11-4F7942?style=flat-square&logo=windows11&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.0.0-2A332A?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.0.1-2A332A?style=flat-square)
 ![License](https://img.shields.io/badge/license-Non--Commercial-4F7942?style=flat-square)
 
 </div>

@@ -26,6 +26,8 @@ use crate::xinput_pad::{
 };
 use controller_notice::{load_embedded_png_icon_for_px, HUB_GAMEPAD_PNG};
 
+const HUB_HOME_DESKTOP_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_home_desktop.png");
+const HUB_HOME_KOKO_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_home_koko.png");
 const HUB_SETTINGS_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_settings.png");
 const HUB_MUSIC_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_music.png");
 const HUB_WX_CLEAR_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_wx_clear.png");
@@ -1960,7 +1962,7 @@ impl eframe::App for KokoApp {
                     }
 
                     if top_alpha > 0.01 {
-                        let classic_toggle_x = (screen.max.x - 98.0 - tb_right)
+                        let classic_toggle_x = (screen.max.x - 102.0 - tb_right)
                             * (1.0 - self.desktop_peek_t)
                             + (screen.center().x - 18.0) * self.desktop_peek_t;
                         let classic_toggle_rect = Rect::from_min_size(
@@ -1991,78 +1993,98 @@ impl eframe::App for KokoApp {
                         let inner_scale =
                             f32::from(self.config.settings.hub_icon_scale).clamp(80.0, 150.0)
                                 / 100.0;
-                        paint_home_arrow_glyph(
-                            ui.painter(),
-                            classic_toggle_rect.center(),
-                            mul_alpha(
-                                premul_white(if ct_hov > 0.1 { 255 } else { 238 }),
-                                top_alpha,
+                        let home_shape = if self.desktop_peek_t >= 0.5 {
+                            HubIconShape::HomeKoko
+                        } else {
+                            HubIconShape::HomeDesktop
+                        };
+                        let home_side = (19.0 * inner_scale).clamp(12.0, 29.0);
+                        let home_tex = self.hub_icon_tex(ctx, home_shape, home_side);
+                        let home_snap = (home_side * ppp).round().clamp(12.0, 128.0) / ppp;
+                        let icon_rect = Rect::from_min_size(
+                            Pos2::new(
+                                ((classic_toggle_rect.center().x - home_snap * 0.5) * ppp).round()
+                                    / ppp,
+                                ((classic_toggle_rect.center().y - home_snap * 0.5) * ppp).round()
+                                    / ppp,
                             ),
-                            inner_scale,
-                            self.desktop_peek_t,
+                            Vec2::splat(home_snap),
                         );
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            home_tex.id(),
+                            icon_rect.size(),
+                        ))
+                        .tint(mul_alpha(
+                            premul_white(if ct_hov > 0.1 { 255 } else { 238 }),
+                            top_alpha,
+                        ))
+                        .paint_at(ui, icon_rect);
                         if ct_resp.clicked() {
                             self.toggle_desktop_peek(ctx);
                         }
                     }
 
                     if classic_alpha > 0.01 {
-                        let dots_rect = Rect::from_min_size(
-                            Pos2::new(screen.max.x - 54.0 - tb_right, top_y_eff),
-                            Vec2::new(34.0, 26.0),
-                        );
-                        let dots_resp = ui.allocate_rect(dots_rect, Sense::click());
-                        let hov = dots_resp.hovered();
-                        let (dots_bg, dots_stroke, dots_round) = match self.config.settings.surface_style {
-                            SurfaceStyle::FrostedAcrylic => {
-                                let dots_idle_a = ((0.05 + 0.38 * clarity) * 255.0).round() as u8;
-                                let bg = if hov {
-                                    premul_white(42)
-                                } else {
-                                    Color32::from_rgba_premultiplied(0, 0, 0, dots_idle_a)
-                                };
-                                let ba = if hov {
-                                    140
-                                } else {
-                                    ((0.12 + 0.24 * clarity) * 255.0).round() as u8
-                                };
-                                (bg, Stroke::new(1.0_f32, mul_alpha(premul_white(ba), classic_alpha)), Rounding::same(8.0))
-                            }
-                            SurfaceStyle::SolidMatte => (
-                                if hov {
-                                    Color32::from_rgba_premultiplied(46, 49, 56, 240)
-                                } else {
-                                    Color32::from_rgba_premultiplied(26, 28, 33, 226)
-                                },
-                                Stroke::new(
-                                    1.0_f32,
-                                    mul_alpha(
-                                        if hov {
-                                            overlay_accent
-                                        } else {
-                                            Color32::from_rgba_premultiplied(64, 68, 76, 220)
-                                        },
-                                        classic_alpha,
-                                    ),
-                                ),
-                                Rounding::same(7.0),
+                        let settings_rect = Rect::from_min_size(
+                            Pos2::new(
+                                ((screen.max.x - 56.0 - tb_right) * ppp).round() / ppp,
+                                (top_y_eff * ppp).round() / ppp,
                             ),
-                        };
-                        ui.painter().rect(
-                            dots_rect,
-                            dots_round,
-                            mul_alpha(dots_bg, classic_alpha),
-                            dots_stroke,
+                            Vec2::splat(36.0),
                         );
-
-                        let c = dots_rect.center();
-                        let dot_col = mul_alpha(premul_white(if hov { 255 } else { 220 }), classic_alpha);
-                        let dot_r = 1.35_f32;
-                        ui.painter().circle_filled(Pos2::new(c.x - 5.5, c.y), dot_r, dot_col);
-                        ui.painter().circle_filled(Pos2::new(c.x, c.y), dot_r, dot_col);
-                        ui.painter().circle_filled(Pos2::new(c.x + 5.5, c.y), dot_r, dot_col);
-
-                        if dots_resp.clicked() {
+                        self.hub_settings_rect = Some(settings_rect);
+                        let settings_resp = ui.allocate_rect(settings_rect, Sense::click());
+                        let settings_hov = ctx.animate_bool_with_time(
+                            egui::Id::new("classic_settings_hov"),
+                            settings_resp.hovered() || self.settings_ui.open,
+                            0.15,
+                        );
+                        let settings_hint_active = self.startup_hint_step == StartupHintStep::Settings
+                            && hub_other_vis > 0.75
+                            && !self.desktop_peek
+                            && !self.settings_ui.open;
+                        let idle_fill_a = ((0.22 + 0.36 * clarity) * 255.0).round() as u8;
+                        let idle_border_a = ((0.12 + 0.18 * clarity) * 255.0).round() as u8;
+                        paint_hub_surface_capsule(
+                            ui.painter(),
+                            settings_rect,
+                            self.config.settings.surface_style,
+                            settings_hov,
+                            self.settings_ui.open || settings_hint_active,
+                            overlay_accent,
+                            idle_fill_a,
+                            idle_border_a,
+                            classic_alpha,
+                        );
+                        if hub_other_vis > 0.35 {
+                            let inner_scale =
+                                f32::from(self.config.settings.hub_icon_scale).clamp(80.0, 150.0)
+                                    / 100.0;
+                            let gear_side = (19.0 * inner_scale).clamp(12.0, 29.0);
+                            let gear_tex = self.hub_icon_tex(ctx, HubIconShape::Gear, gear_side);
+                            let gear_snap = (gear_side * ppp).round().clamp(12.0, 128.0) / ppp;
+                            let icon_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    ((settings_rect.center().x - gear_snap * 0.5) * ppp).round()
+                                        / ppp,
+                                    ((settings_rect.center().y - gear_snap * 0.5) * ppp).round()
+                                        / ppp,
+                                ),
+                                Vec2::splat(gear_snap),
+                            );
+                            let gear_col = mul_alpha(
+                                premul_white(if settings_hov > 0.1 { 255 } else { 234 }),
+                                classic_alpha,
+                            );
+                            egui::Image::new(egui::load::SizedTexture::new(
+                                gear_tex.id(),
+                                icon_rect.size(),
+                            ))
+                            .tint(gear_col)
+                            .paint_at(ui, icon_rect);
+                        }
+                        if settings_resp.clicked() && hub_other_vis > 0.5 {
+                            self.startup_hint_step = StartupHintStep::None;
                             self.settings_ui.open = !self.settings_ui.open;
                             if self.settings_ui.open {
                                 self.settings_ui.tab = settings::SettingsTab::General;
@@ -2075,7 +2097,7 @@ impl eframe::App for KokoApp {
                     }
 
                     let ctrl_icon_space = classic_ctrl_vis * 44.0;
-                    let pos_right = Pos2::new(screen.max.x - 384.0 - tb_right, top_y_eff + 34.0);
+                    let pos_right = Pos2::new(screen.max.x - 380.0 - tb_right, top_y_eff + 50.0);
                     let pos_left = Pos2::new(margin_x, left_bottom + ctrl_icon_space);
                     let target_pos = match self.config.settings.music_position {
                         MusicPosition::TopRight => pos_right,
@@ -3743,13 +3765,27 @@ impl KokoApp {
                         premul_white(if hov_t > 0.1 { 255 } else { 238 }),
                         alpha,
                     );
-                    paint_home_arrow_glyph(
-                        ui.painter(),
-                        rect.center(),
-                        glyph_col,
-                        inner_scale,
-                        peek_t,
+                    let home_shape = if peek_t >= 0.5 {
+                        HubIconShape::HomeKoko
+                    } else {
+                        HubIconShape::HomeDesktop
+                    };
+                    let home_side = (19.0 * inner_scale).clamp(12.0, 29.0);
+                    let home_tex = self.hub_icon_tex(ctx, home_shape, home_side);
+                    let home_snap = (home_side * ppp).round().clamp(12.0, 128.0) / ppp;
+                    let icon_rect = Rect::from_min_size(
+                        Pos2::new(
+                            snap_px(rect.center().x - home_snap * 0.5),
+                            snap_px(rect.center().y - home_snap * 0.5),
+                        ),
+                        Vec2::splat(home_snap),
                     );
+                    egui::Image::new(egui::load::SizedTexture::new(
+                        home_tex.id(),
+                        icon_rect.size(),
+                    ))
+                    .tint(glyph_col)
+                    .paint_at(ui, icon_rect);
                     if hov_t > 0.04
                         && !self.desktop_peek
                         && self.startup_hint_step != StartupHintStep::Desktop
@@ -5180,6 +5216,8 @@ fn paint_hub_tooltip(
 
 #[derive(Clone, Copy)]
 enum HubIconShape {
+    HomeDesktop,
+    HomeKoko,
     Gear,
     Gamepad,
     Music,
@@ -5189,6 +5227,8 @@ enum HubIconShape {
 impl HubIconShape {
     fn cache_key(self) -> &'static str {
         match self {
+            HubIconShape::HomeDesktop => "hub_home_desktop_min",
+            HubIconShape::HomeKoko => "hub_home_koko_min",
             HubIconShape::Gear => "hub_settings_min",
             HubIconShape::Gamepad => "hub_gamepad_min",
             HubIconShape::Music => "hub_music_min",
@@ -5204,6 +5244,8 @@ impl HubIconShape {
 
     fn png_bytes(self) -> &'static [u8] {
         match self {
+            HubIconShape::HomeDesktop => HUB_HOME_DESKTOP_PNG,
+            HubIconShape::HomeKoko => HUB_HOME_KOKO_PNG,
             HubIconShape::Gear => HUB_SETTINGS_PNG,
             HubIconShape::Gamepad => HUB_GAMEPAD_PNG,
             HubIconShape::Music => HUB_MUSIC_PNG,
@@ -5216,65 +5258,6 @@ impl HubIconShape {
             HubIconShape::Weather(WeatherIconKind::Fog) => HUB_WX_FOG_PNG,
         }
     }
-}
-
-fn paint_home_arrow_glyph(
-    painter: &egui::Painter,
-    c: Pos2,
-    color: Color32,
-    scale: f32,
-    flip_t: f32,
-) {
-    // Option A: pure-outline continuous minimalist rounded house (zero fill) + separated arrow.
-    let u = 0.84 * scale.clamp(0.75, 1.45);
-    let pt = |vx: f32, vy: f32| Pos2::new(c.x + (vx - 12.0) * u, c.y + (vy - 12.5) * u);
-    let stroke_w = (1.75 * u).max(1.25);
-    let stroke = Stroke::new(stroke_w, color);
-    let cap_r = stroke_w * 0.5;
-
-    let mut house_pts = vec![
-        pt(11.6, 11.4),
-        pt(16.5, 6.7),
-        pt(21.4, 11.4),
-        pt(21.4, 17.1),
-    ];
-    for t in [0.33_f32, 0.67, 1.0] {
-        let mt = 1.0 - t;
-        let x = mt * mt * 21.4 + 2.0 * mt * t * 21.4 + t * t * 20.0;
-        let y = mt * mt * 17.1 + 2.0 * mt * t * 18.5 + t * t * 18.5;
-        house_pts.push(pt(x, y));
-    }
-    house_pts.push(pt(13.0, 18.5));
-    for t in [0.33_f32, 0.67, 1.0] {
-        let mt = 1.0 - t;
-        let x = mt * mt * 13.0 + 2.0 * mt * t * 11.6 + t * t * 11.6;
-        let y = mt * mt * 18.5 + 2.0 * mt * t * 18.5 + t * t * 17.1;
-        house_pts.push(pt(x, y));
-    }
-    for i in 0..house_pts.len() {
-        let a = house_pts[i];
-        let b = house_pts[(i + 1) % house_pts.len()];
-        painter.line_segment([a, b], stroke);
-        painter.circle_filled(a, cap_r, color);
-    }
-
-    let f = flip_t.clamp(0.0, 1.0);
-    let angle = f * std::f32::consts::PI;
-    let dir = Vec2::new(angle.cos(), angle.sin());
-    let perp = Vec2::new(-dir.y, dir.x);
-    let arrow_c = pt(5.05, 12.8);
-    let tip = arrow_c + dir * (2.8 * u);
-    let tail = arrow_c - dir * (2.8 * u);
-    let wing_a = tip - dir * (2.45 * u) + perp * (2.35 * u);
-    let wing_b = tip - dir * (2.45 * u) - perp * (2.35 * u);
-
-    painter.line_segment([tail, tip], stroke);
-    painter.line_segment([wing_a, tip], stroke);
-    painter.line_segment([wing_b, tip], stroke);
-    painter.circle_filled(tail, cap_r, color);
-    painter.circle_filled(tip, cap_r, color);
-    painter.circle_filled(wing_a, cap_r, color);
-    painter.circle_filled(wing_b, cap_r, color);
 }
 
 fn paint_music_glyph(

@@ -1,6 +1,6 @@
 [package]
 name = "Koko"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Lightweight Windows desktop application & game launcher"
 license-file = "LICENSE"
