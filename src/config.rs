@@ -38,13 +38,24 @@ impl Default for IconColorStyle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MusicPosition {
     TopRight,
     TopLeft,
-    BesideApps,
-    AboveApps,
+}
+
+impl<'de> Deserialize<'de> for MusicPosition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "top_left" => Self::TopLeft,
+            _ => Self::TopRight,
+        })
+    }
 }
 
 impl Default for MusicPosition {
@@ -160,10 +171,7 @@ pub struct LauncherSettings {
 
     // Controller
     pub controller_enabled: bool,
-    pub controller_notify_enabled: bool,
     pub controller_compact_idle: bool,
-    pub controller_battery_enabled: bool,
-    pub controller_usb_indicator: bool,
     pub controller_sound_enabled: bool,
     pub controller_reorder_enabled: bool,
 }
@@ -214,10 +222,7 @@ impl Default for LauncherSettings {
             show_music_player: true,
             music_position: MusicPosition::TopRight,
             controller_enabled: true,
-            controller_notify_enabled: true,
             controller_compact_idle: true,
-            controller_battery_enabled: true,
-            controller_usb_indicator: true,
             controller_sound_enabled: true,
             controller_reorder_enabled: true,
         }

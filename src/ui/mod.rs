@@ -17,12 +17,13 @@ use crate::weather::{fetch_weather, WeatherData, WeatherIconKind};
 use crate::windows_api::{
     apply_rounded_corners_by_title, current_windows_wallpaper_path, desktop_in_front,
     extract_file_icon_rgba, is_fullscreen_busy, is_taskbar_autohide, is_windows_dark_theme,
-    launch_target, set_taskbar_visible, taskbar_work_insets_px, trim_working_set,
+    launch_target, pin_overlay_to_bottom_now, set_taskbar_visible, sync_overlay_bottom_pin,
+    taskbar_work_insets_px, trim_working_set,
 };
 use crate::xinput_pad::{
-    BatteryStatus, XboxPad, PAD_A, PAD_B, PAD_DIRECTIONS, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_UP,
+    XboxPad, PAD_A, PAD_B, PAD_DIRECTIONS, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_UP,
 };
-use controller_notice::{load_embedded_png_icon_for_px, ControllerNotice, HUB_GAMEPAD_PNG};
+use controller_notice::{load_embedded_png_icon_for_px, HUB_GAMEPAD_PNG};
 
 const HUB_SETTINGS_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_settings.png");
 const HUB_MUSIC_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_music.png");
@@ -155,7 +156,6 @@ struct PadSnapshot {
     connected: bool,
     buttons: u16,
     pressed_edges: u16,
-    battery: Option<BatteryStatus>,
 }
 
 enum MediaWorkerCmd {
@@ -188,6 +188,8 @@ pub struct KokoApp {
     app_row_origins: [Pos2; 2],
     app_slot_step_x: f32,
     app_visual_offsets: HashMap<String, Vec2>,
+    pending_app_from_pos: HashMap<String, Pos2>,
+    prev_two_app_rows: bool,
     game_visual_offsets: HashMap<String, Vec2>,
     prev_visible_game_keys: HashSet<String>,
     game_reveal_anims: HashMap<String, (Instant, f32)>,
@@ -215,8 +217,12 @@ pub struct KokoApp {
     media_enabled_flag: Arc<AtomicBool>,
     sleeping_flag: Arc<AtomicBool>,
     media_synced_at: Instant,
+    media_track_hold_until: Option<Instant>,
+    media_empty_streak: u8,
     music_playing_since_stop: Option<Instant>,
     music_has_been_active: bool,
+    classic_music_pos: Option<Pos2>,
+    classic_music_moving: bool,
 
     // Theme & wallpaper accent sync
     windows_dark: bool,
@@ -240,8 +246,6 @@ pub struct KokoApp {
     pad_connected: bool,
     pad_buttons: u16,
     pad_pending_edges: VecDeque<u16>,
-    pad_battery: Option<BatteryStatus>,
-    notice: ControllerNotice,
     pad_focus: Option<(FocusSection, usize)>,
     pad_reordering: bool,
     pad_a_hold_start: Option<Instant>,
@@ -286,6 +290,7 @@ impl KokoApp {
         let (cover_decode_tx, cover_decode_rx) = spawn_cover_loader(cc.egui_ctx.clone());
         let live_engine = LiveWallpaperEngine::new(cc.egui_ctx.clone());
         let init_live_path = config.settings.live_wallpaper_path.trim().to_owned();
+        let init_two_app_rows = config.settings.app_two_rows;
         let windows_dark = is_windows_dark_theme();
         let onboarding = if !config.settings.onboarding_completed {
             Some(OnboardingWizard::new(&config))
@@ -314,6 +319,8 @@ impl KokoApp {
             app_row_origins: [Pos2::ZERO, Pos2::ZERO],
             app_slot_step_x: 90.0,
             app_visual_offsets: HashMap::new(),
+            pending_app_from_pos: HashMap::new(),
+            prev_two_app_rows: init_two_app_rows,
             game_visual_offsets: HashMap::new(),
             prev_visible_game_keys: HashSet::new(),
             game_reveal_anims: HashMap::new(),
@@ -337,8 +344,12 @@ impl KokoApp {
             media_enabled_flag,
             sleeping_flag,
             media_synced_at: Instant::now(),
+            media_track_hold_until: None,
+            media_empty_streak: 0,
             music_playing_since_stop: None,
             music_has_been_active: false,
+            classic_music_pos: None,
+            classic_music_moving: false,
             windows_dark,
             last_theme_check: Instant::now(),
             desktop_accent: None,
@@ -356,8 +367,6 @@ impl KokoApp {
             pad_connected: false,
             pad_buttons: 0,
             pad_pending_edges: VecDeque::new(),
-            pad_battery: None,
-            notice: ControllerNotice::default(),
             pad_focus: None,
             pad_reordering: false,
             pad_a_hold_start: None,
@@ -702,6 +711,40 @@ impl KokoApp {
             .collect()
     }
 
+    fn apps_for_row_raw(&self, row: u8) -> Vec<(usize, TileItem)> {
+        let row_norm = row.min(1);
+        self.config
+            .apps
+            .iter()
+            .filter(|a| !a.hidden)
+            .enumerate()
+            .filter(|(_, a)| a.row.min(1) == row_norm)
+            .map(|(gi, a)| (gi, a.clone()))
+            .collect()
+    }
+
+    fn collapse_second_app_row_to_first(&mut self) -> bool {
+        let had_row2 = self.config.apps.iter().any(|a| a.row != 0);
+        if !had_row2 {
+            return false;
+        }
+        let mut row0_items = Vec::with_capacity(self.config.apps.len());
+        let mut row1_items = Vec::new();
+        for mut item in self.config.apps.drain(..) {
+            if item.row.min(1) == 0 {
+                item.row = 0;
+                row0_items.push(item);
+            } else {
+                item.row = 0;
+                row1_items.push(item);
+            }
+        }
+        row0_items.extend(row1_items);
+        self.config.apps = row0_items;
+        let _ = self.config.save(&self.paths.config_file);
+        true
+    }
+
     fn poll_background_services(&mut self, ctx: &egui::Context) {
         let modal_open = self.onboarding.is_some()
             || self.settings_ui.open
@@ -833,8 +876,46 @@ impl KokoApp {
         }
 
         while let Ok(res) = self.media_rx.try_recv() {
-            self.media = res;
-            self.media_synced_at = Instant::now();
+            match res {
+                Some(info) => {
+                    let switching = self
+                        .media_track_hold_until
+                        .is_some_and(|until| Instant::now() < until);
+                    if switching {
+                        let title_changed = self
+                            .media
+                            .as_ref()
+                            .is_some_and(|prev| prev.title != info.title);
+                        let was_playing = self.media.as_ref().is_some_and(|prev| prev.playing);
+                        if title_changed {
+                            self.media_track_hold_until = None;
+                            self.media = Some(info);
+                        } else {
+                            let mut merged = info;
+                            if was_playing && !merged.playing {
+                                merged.playing = true;
+                            }
+                            self.media = Some(merged);
+                        }
+                    } else {
+                        self.media = Some(info);
+                    }
+                    self.media_synced_at = Instant::now();
+                    self.media_empty_streak = 0;
+                }
+                None => {
+                    let switching = self
+                        .media_track_hold_until
+                        .is_some_and(|until| Instant::now() < until);
+                    if !switching {
+                        self.media_empty_streak = self.media_empty_streak.saturating_add(1);
+                        if self.media_empty_streak >= 3 {
+                            self.media = None;
+                            self.media_synced_at = Instant::now();
+                        }
+                    }
+                }
+            }
         }
 
         if !self.startup_trim_done && self.started_at.elapsed() >= Duration::from_secs(4) {
@@ -856,12 +937,10 @@ impl KokoApp {
             self.pad_connected = false;
             self.pad_buttons = 0;
             self.pad_pending_edges.clear();
-            self.pad_battery = None;
             self.pad_focus = None;
             self.pad_reordering = false;
             self.pad_a_hold_start = None;
             self.pad_a_consumed = false;
-            self.notice.hide();
             return;
         }
 
@@ -871,32 +950,19 @@ impl KokoApp {
                     self.pad_connected = false;
                     self.pad_buttons = 0;
                     self.pad_pending_edges.clear();
-                    self.pad_battery = None;
                     self.pad_focus = None;
                     self.pad_reordering = false;
                     self.pad_a_hold_start = None;
                     self.pad_a_consumed = false;
                     self.pad_scroll_pending = false;
-                    self.notice.hide();
                 }
                 continue;
             }
             if !self.pad_connected {
                 self.pad_connected = true;
-                self.pad_battery = snap.battery.clone();
                 if self.config.settings.controller_sound_enabled {
                     play_sound(SoundKind::Connect);
                 }
-                if !self.config.settings.top_hub_enabled
-                    && self.config.settings.controller_notify_enabled
-                {
-                    self.notice.trigger_connect(snap.battery.clone());
-                } else {
-                    self.notice.update_battery(snap.battery.clone());
-                }
-            } else if snap.battery.is_some() {
-                self.pad_battery = snap.battery.clone();
-                self.notice.update_battery(snap.battery.clone());
             }
             self.pad_buttons = snap.buttons;
             if snap.pressed_edges != 0 && self.pad_pending_edges.len() < 8 {
@@ -969,18 +1035,12 @@ impl KokoApp {
             {
                 self.pad_a_hold_start = Some(now);
                 self.pad_a_consumed = false;
-            } else if let Some((sec, idx)) = self.pad_focus {
-                let target = match sec {
-                    FocusSection::Apps => self.visible_apps().get(idx).cloned(),
-                    FocusSection::Games => self.visible_games().get(idx).cloned(),
-                };
-                if let Some(tile) = target {
+            } else if let Some((FocusSection::Games, idx)) = self.pad_focus {
+                if let Some(tile) = self.visible_games().get(idx).cloned() {
                     let _ = launch_target(&tile.path);
-                    if sec == FocusSection::Games {
-                        self.mark_game_launched(&tile.name, &tile.path);
-                        self.pad_focus = Some((FocusSection::Games, 0));
-                        self.pad_scroll_pending = true;
-                    }
+                    self.mark_game_launched(&tile.name, &tile.path);
+                    self.pad_focus = Some((FocusSection::Games, 0));
+                    self.pad_scroll_pending = true;
                     ctx.request_repaint();
                 }
                 self.pad_a_consumed = true;
@@ -1095,95 +1155,44 @@ impl KokoApp {
     }
 
     fn move_pad_focus(&mut self, dir: u16) {
-        let row0 = self.apps_for_row_indexed(0);
-        let row1 = self.apps_for_row_indexed(1);
         let game_count = self.visible_games().len();
-        let two_rows = self.config.settings.app_two_rows;
-
-        if self.pad_focus.is_none() {
-            if game_count > 0 {
-                self.pad_focus = Some((FocusSection::Games, 0));
-                self.pad_scroll_pending = true;
-                if self.config.settings.controller_sound_enabled {
-                    play_sound(SoundKind::GameMove);
-                }
-            } else if !self.config.settings.hide_applications {
-                if let Some((gi, _)) = row0.first().or_else(|| row1.first()) {
-                    self.pad_focus = Some((FocusSection::Apps, *gi));
-                    self.pad_scroll_pending = true;
-                }
-            }
-            self.games_scroll_animating = false;
-            self.games_scroll_apply = false;
-            self.apps_scroll_animating = [false, false];
-            self.apps_scroll_apply = [false, false];
+        if game_count == 0 {
+            self.pad_focus = None;
             return;
         }
 
-        let Some((sec, idx)) = self.pad_focus else { return };
-        let prev = self.pad_focus;
-        match sec {
-            FocusSection::Games => {
-                if (dir & PAD_LEFT) != 0 && idx > 0 {
-                    self.pad_focus = Some((FocusSection::Games, idx - 1));
-                } else if (dir & PAD_RIGHT) != 0 && idx + 1 < game_count {
-                    self.pad_focus = Some((FocusSection::Games, idx + 1));
-                } else if (dir & PAD_UP) != 0 && !self.config.settings.hide_applications {
-                    let target_row = if two_rows && !row1.is_empty() {
-                        &row1
-                    } else if !row0.is_empty() {
-                        &row0
-                    } else {
-                        &row1
-                    };
-                    if let Some((gi, _)) = target_row.get(idx.min(target_row.len().saturating_sub(1)))
-                    {
-                        self.pad_focus = Some((FocusSection::Apps, *gi));
-                    }
-                }
+        if !matches!(self.pad_focus, Some((FocusSection::Games, _))) {
+            self.pad_focus = Some((FocusSection::Games, 0));
+            self.pad_scroll_pending = true;
+            if self.config.settings.controller_sound_enabled {
+                play_sound(SoundKind::GameMove);
             }
-            FocusSection::Apps => {
-                let (cur_row, cur_local) = if let Some(pos) = row0.iter().position(|(gi, _)| *gi == idx) {
-                    (0u8, pos)
-                } else if let Some(pos) = row1.iter().position(|(gi, _)| *gi == idx) {
-                    (1u8, pos)
-                } else {
-                    (0u8, 0)
-                };
-                let cur_slice = if cur_row == 0 { &row0 } else { &row1 };
-                if (dir & PAD_LEFT) != 0 && cur_local > 0 {
-                    self.pad_focus = Some((FocusSection::Apps, cur_slice[cur_local - 1].0));
-                } else if (dir & PAD_RIGHT) != 0 && cur_local + 1 < cur_slice.len() {
-                    self.pad_focus = Some((FocusSection::Apps, cur_slice[cur_local + 1].0));
-                } else if (dir & PAD_UP) != 0 && cur_row == 1 && !row0.is_empty() {
-                    let gi = row0[cur_local.min(row0.len() - 1)].0;
-                    self.pad_focus = Some((FocusSection::Apps, gi));
-                } else if (dir & PAD_DOWN) != 0 {
-                    if cur_row == 0 && two_rows && !row1.is_empty() {
-                        let gi = row1[cur_local.min(row1.len() - 1)].0;
-                        self.pad_focus = Some((FocusSection::Apps, gi));
-                    } else if game_count > 0 {
-                        self.pad_focus = Some((FocusSection::Games, cur_local.min(game_count - 1)));
-                    }
-                }
-            }
+            self.games_scroll_animating = false;
+            self.games_scroll_apply = false;
+            return;
         }
+
+        let Some((FocusSection::Games, idx)) = self.pad_focus else {
+            return;
+        };
+        let clamped_idx = idx.min(game_count - 1);
+        let prev = self.pad_focus;
+        if (dir & PAD_LEFT) != 0 && clamped_idx > 0 {
+            self.pad_focus = Some((FocusSection::Games, clamped_idx - 1));
+        } else if (dir & PAD_RIGHT) != 0 && clamped_idx + 1 < game_count {
+            self.pad_focus = Some((FocusSection::Games, clamped_idx + 1));
+        } else if clamped_idx != idx {
+            self.pad_focus = Some((FocusSection::Games, clamped_idx));
+        }
+
         if self.pad_focus != prev {
             self.games_scroll_animating = false;
             self.games_scroll_apply = false;
-            self.apps_scroll_animating = [false, false];
-            self.apps_scroll_apply = [false, false];
             self.pad_scroll_pending = true;
-            if matches!(self.pad_focus, Some((FocusSection::Games, _)))
-                && self.config.settings.controller_sound_enabled
-            {
+            if self.config.settings.controller_sound_enabled {
                 play_sound(SoundKind::GameMove);
             }
         }
-    }
-
-    fn visible_apps(&self) -> Vec<TileItem> {
-        self.config.apps.iter().filter(|a| !a.hidden).cloned().collect()
     }
 
     fn visible_games(&self) -> Vec<TileItem> {
@@ -1222,16 +1231,7 @@ impl eframe::App for KokoApp {
             if self.config.settings.controller_sound_enabled {
                 play_sound(SoundKind::Connect);
             }
-            let preview_batt = Some(BatteryStatus {
-                wired: false,
-                percent: Some(84),
-            });
-            if self.config.settings.top_hub_enabled {
-                self.pad_preview_until = Some(Instant::now() + Duration::from_secs(4));
-                self.notice.update_battery(preview_batt);
-            } else {
-                self.notice.trigger_connect(preview_batt);
-            }
+            self.pad_preview_until = Some(Instant::now() + Duration::from_secs(4));
         }
         if self.settings_ui.weather_refresh_requested {
             self.settings_ui.weather_refresh_requested = false;
@@ -1262,6 +1262,7 @@ impl eframe::App for KokoApp {
         }
 
         // Update active drag target & handle smooth drag release
+        let mut drag_just_finished = false;
         if let Some(drag) = &mut self.drag_state {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             if let Some(pointer) = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
@@ -1324,6 +1325,7 @@ impl eframe::App for KokoApp {
                 }
             }
             if ctx.input(|i| !i.pointer.primary_down()) {
+                drag_just_finished = true;
                 let finished = self.drag_state.take();
                 let pointer = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
                 if let Some(d) = finished {
@@ -1455,6 +1457,20 @@ impl eframe::App for KokoApp {
                 trim_working_set();
             }
         }
+        sync_overlay_bottom_pin(!wants_modal_level);
+        if !wants_modal_level
+            && (self.drag_state.is_some()
+                || drag_just_finished
+                || (self.settings_vp_open && ctx.input(|i| i.pointer.any_pressed())))
+        {
+            pin_overlay_to_bottom_now();
+        }
+        if drag_just_finished && self.settings_vp_open {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("koko_settings_viewport"),
+                egui::ViewportCommand::Focus,
+            );
+        }
 
         let ppp = ctx.pixels_per_point().max(1.0);
         let (tb_l_px, tb_t_px, tb_r_px, tb_b_px) = taskbar_work_insets_px();
@@ -1529,6 +1545,46 @@ impl eframe::App for KokoApp {
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
 
         let mut any_tile_animating = false;
+        let cur_two_app_rows = self.config.settings.app_two_rows;
+        let has_row2_apps = self.config.apps.iter().any(|a| a.row != 0);
+        if !cur_two_app_rows && (self.prev_two_app_rows || has_row2_apps) {
+            if self
+                .drag_state
+                .as_ref()
+                .is_some_and(|d| d.section == FocusSection::Apps)
+            {
+                self.drag_state = None;
+            }
+            self.pending_app_from_pos.clear();
+            if has_row2_apps {
+                for r in 0..2u8 {
+                    for (local_i, (_, item)) in self.apps_for_row_raw(r).iter().enumerate() {
+                        if let Some((_, _, _, old_slot)) = self
+                            .prev_app_slots
+                            .iter()
+                            .find(|(_, pr, li, _)| *pr == r && *li == local_i)
+                        {
+                            let key = format!("{}|{}", item.name, item.path);
+                            let cur_off = self
+                                .app_visual_offsets
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(Vec2::ZERO);
+                            self.pending_app_from_pos.insert(key, old_slot.min + cur_off);
+                        }
+                    }
+                }
+                self.collapse_second_app_row_to_first();
+                any_tile_animating = true;
+            }
+            self.apps_scroll_x[1] = 0.0;
+            self.apps_scroll_target[1] = 0.0;
+            self.apps_scroll_max[1] = 0.0;
+            self.apps_scroll_animating[1] = false;
+            self.apps_scroll_apply[1] = false;
+        }
+        self.prev_two_app_rows = cur_two_app_rows;
+
         let vis_games = self.visible_games();
         let app_rows_items = [
             self.apps_for_row_indexed(0),
@@ -1773,7 +1829,9 @@ impl eframe::App for KokoApp {
                     left_bottom += self.config.settings.weather_font_size as f32 + 12.0;
                 }
 
+                self.classic_music_moving = false;
                 if self.config.settings.top_hub_enabled {
+                    self.classic_music_pos = None;
                     if top_alpha > 0.01 {
                         self.paint_top_center_hub(
                             ui,
@@ -1790,21 +1848,60 @@ impl eframe::App for KokoApp {
                         );
                     }
                 } else {
-                    // Classic top-left controller notice & top-right Settings + Music widget
-                    self.notice.paint(
-                        ctx,
-                        Pos2::new(margin_x, left_bottom),
-                        self.config.settings.controller_compact_idle,
-                        self.config.settings.controller_battery_enabled,
-                        self.config.settings.controller_usb_indicator,
-                        self.config.settings.surface_style,
-                        clarity,
-                        overlay_accent,
+                    // Classic compact joystick icon (no banner toast, no green dot, no battery/USB) + top-right Settings + animated Top Left / Top Right Music widget
+                    let preview_active = self
+                        .pad_preview_until
+                        .is_some_and(|until| Instant::now() < until);
+                    if !preview_active {
+                        self.pad_preview_until = None;
+                    }
+                    let classic_ctrl_wanted = self.config.settings.controller_enabled
+                        && self.config.settings.controller_compact_idle
+                        && (self.pad_connected || preview_active);
+                    let classic_ctrl_vis = ctx.animate_bool_with_time(
+                        egui::Id::new("classic_ctrl_icon_vis"),
+                        classic_ctrl_wanted,
+                        0.24,
                     );
+                    if classic_ctrl_vis > 0.01 && top_alpha > 0.01 {
+                        let badge_rect = Rect::from_min_size(
+                            Pos2::new(margin_x, left_bottom),
+                            Vec2::splat(36.0),
+                        );
+                        let idle_fill_a = ((0.22 + 0.36 * clarity) * 255.0).round() as u8;
+                        let idle_border_a = ((0.12 + 0.18 * clarity) * 255.0).round() as u8;
+                        let eff_a = top_alpha * classic_ctrl_vis;
+                        paint_hub_surface_capsule(
+                            ui.painter(),
+                            badge_rect,
+                            self.config.settings.surface_style,
+                            0.0,
+                            false,
+                            overlay_accent,
+                            idle_fill_a,
+                            idle_border_a,
+                            eff_a,
+                        );
+                        let pad_tex = self.hub_icon_tex(ctx, HubIconShape::Gamepad, 20.0);
+                        let pad_snap = (20.0 * ppp).round().clamp(12.0, 128.0) / ppp;
+                        let icon_rect = Rect::from_min_size(
+                            Pos2::new(
+                                ((badge_rect.center().x - pad_snap * 0.5) * ppp).round() / ppp,
+                                ((badge_rect.center().y - pad_snap * 0.5) * ppp).round() / ppp,
+                            ),
+                            Vec2::splat(pad_snap),
+                        );
+                        egui::Image::new(egui::load::SizedTexture::new(
+                            pad_tex.id(),
+                            icon_rect.size(),
+                        ))
+                        .tint(mul_alpha(premul_white(238), eff_a))
+                        .paint_at(ui, icon_rect);
+                    }
 
                     if top_alpha > 0.01 {
                         let dots_rect = Rect::from_min_size(
-                            Pos2::new(screen.max.x - 54.0, top_y_eff),
+                            Pos2::new(screen.max.x - 54.0 - tb_right, top_y_eff),
                             Vec2::new(34.0, 26.0),
                         );
                         let dots_resp = ui.allocate_rect(dots_rect, Sense::click());
@@ -1860,34 +1957,70 @@ impl eframe::App for KokoApp {
 
                         if dots_resp.clicked() {
                             self.settings_ui.open = !self.settings_ui.open;
+                            if self.settings_ui.open {
+                                ctx.send_viewport_cmd_to(
+                                    egui::ViewportId::from_hash_of("koko_settings_viewport"),
+                                    egui::ViewportCommand::Focus,
+                                );
+                            }
                         }
                     }
 
+                    let ctrl_icon_space = classic_ctrl_vis * 44.0;
+                    let pos_right = Pos2::new(screen.max.x - 384.0 - tb_right, top_y_eff + 34.0);
+                    let pos_left = Pos2::new(margin_x, left_bottom + ctrl_icon_space);
+                    let target_pos = match self.config.settings.music_position {
+                        MusicPosition::TopRight => pos_right,
+                        MusicPosition::TopLeft => pos_left,
+                    };
+
                     let show_music_now = self.config.settings.show_music_player
-                        && (in_music_preview || is_playing_now || in_grace);
+                        && (in_music_preview || is_playing_now || (in_grace && self.media.is_some()));
                     let music_vis_t = ctx.animate_bool_with_time(
                         egui::Id::new("music_card_vis"),
                         show_music_now,
                         0.35,
                     );
+                    let card_pos_base = if music_vis_t <= 0.01 {
+                        self.classic_music_pos = Some(target_pos);
+                        target_pos
+                    } else {
+                        let cur = self.classic_music_pos.get_or_insert(target_pos);
+                        let diff = target_pos - *cur;
+                        if diff.length_sq() > 0.25 {
+                            let ease = 1.0 - (-13.5 * dt).exp();
+                            *cur += diff * ease;
+                            self.classic_music_moving = true;
+                            ctx.request_repaint();
+                        } else {
+                            *cur = target_pos;
+                        }
+                        *cur
+                    };
+
                     if music_vis_t > 0.01 && top_alpha > 0.01 {
-                        let mut card_pos = match self.config.settings.music_position {
-                            MusicPosition::TopRight => Pos2::new(screen.max.x - 384.0, top_y_eff + 34.0),
-                            MusicPosition::TopLeft => Pos2::new(margin_x, left_bottom + 46.0),
-                            MusicPosition::BesideApps => {
-                                Pos2::new(screen.max.x - 405.0, screen.max.y - 315.0)
-                            }
-                            MusicPosition::AboveApps => Pos2::new(margin_x, screen.max.y - 445.0),
-                        };
+                        let mut card_pos = card_pos_base;
                         card_pos.y += (1.0 - music_vis_t) * 12.0;
-                        self.draw_music_card(
-                            ui,
-                            ctx,
-                            card_pos,
-                            music_vis_t * top_alpha,
-                            clarity,
-                            overlay_accent,
-                        );
+                        let card_order = if self.settings_ui.open {
+                            egui::Order::Middle
+                        } else {
+                            egui::Order::Foreground
+                        };
+                        egui::Area::new(egui::Id::new("koko_classic_music_card"))
+                            .order(card_order)
+                            .constrain(false)
+                            .fixed_pos(card_pos)
+                            .show(ctx, |card_ui| {
+                                card_ui.set_clip_rect(screen);
+                                self.draw_music_card(
+                                    card_ui,
+                                    ctx,
+                                    card_pos,
+                                    music_vis_t * top_alpha,
+                                    clarity,
+                                    overlay_accent,
+                                );
+                            });
                     }
                 }
 
@@ -2101,7 +2234,7 @@ impl eframe::App for KokoApp {
                                         );
                                     }
 
-                                    if row_idx == 1 && row_apps.is_empty() && !self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Apps && d.hover_target_row == 1)
+                                    if two_app_rows && row_idx == 1 && row_apps.is_empty() && !self.drag_state.as_ref().is_some_and(|d| d.section == FocusSection::Apps && d.hover_target_row == 1)
                                     {
                                         let hint_w = (slot_w * 1.85).max(136.0);
                                         let hint_h = icon_card_side + 26.0;
@@ -2140,8 +2273,6 @@ impl eframe::App for KokoApp {
                                     for (local_idx, (global_idx, item)) in
                                         row_apps.iter().enumerate()
                                     {
-                                        let focused =
-                                            self.pad_focus == Some((FocusSection::Apps, *global_idx));
                                         let slot_h = icon_card_side + 26.0;
                                         let (slot_rect, resp) = ui.allocate_exact_size(
                                             Vec2::new(slot_w, slot_h),
@@ -2204,17 +2335,23 @@ impl eframe::App for KokoApp {
                                                 &item.path,
                                                 &item.name,
                                             )),
-                                            (focused || resp.hovered())
-                                                && self.drag_state.is_none(),
+                                            resp.hovered() && self.drag_state.is_none(),
                                         );
-                                        if focused && self.pad_scroll_pending {
-                                            self.pad_scroll_pending = false;
-                                            ui.scroll_to_rect(slot_rect, Some(egui::Align::Center));
-                                        }
 
+                                        let app_key = format!("{}|{}", item.name, item.path);
+                                        if let Some(from_pos) =
+                                            self.pending_app_from_pos.remove(&app_key)
+                                        {
+                                            let delta = from_pos - base_rect.min;
+                                            if delta.length_sq() > 0.25 {
+                                                self.app_visual_offsets
+                                                    .insert(app_key.clone(), delta);
+                                                ctx.request_repaint();
+                                            }
+                                        }
                                         let anim_offset = self
                                             .app_visual_offsets
-                                            .get(&format!("{}|{}", item.name, item.path))
+                                            .get(&app_key)
                                             .copied()
                                             .unwrap_or(Vec2::ZERO);
 
@@ -2250,6 +2387,14 @@ impl eframe::App for KokoApp {
                                             * (card_rect.width() * 0.5);
 
                                         if app_alpha > 0.01 {
+                                            let expand_v_clip = anim_offset.y.abs() > 0.5;
+                                            let saved_clip = ui.clip_rect();
+                                            if expand_v_clip {
+                                                ui.set_clip_rect(Rect::from_min_max(
+                                                    Pos2::new(saved_clip.min.x, screen.min.y),
+                                                    Pos2::new(saved_clip.max.x, screen.max.y),
+                                                ));
+                                            }
                                             if !is_dragged_src {
                                                 let glass_mode =
                                                     self.config.settings.app_icon_glass_bg;
@@ -2275,13 +2420,7 @@ impl eframe::App for KokoApp {
                                                     )
                                                 };
 
-                                                let border = if focused && self.drag_state.is_none()
-                                                {
-                                                    Stroke::new(
-                                                        2.4_f32,
-                                                        mul_alpha(overlay_accent, app_alpha),
-                                                    )
-                                                } else if hov_t > 0.02 {
+                                                let border = if hov_t > 0.02 {
                                                     let hov_border_col = premul_white(
                                                         (hov_t * 240.0).round() as u8,
                                                     );
@@ -2406,6 +2545,9 @@ impl eframe::App for KokoApp {
                                                     mul_alpha(premul_white(245), app_alpha),
                                                     fade,
                                                 );
+                                            }
+                                            if expand_v_clip {
+                                                ui.set_clip_rect(saved_clip);
                                             }
                                         }
 
@@ -3015,6 +3157,7 @@ impl eframe::App for KokoApp {
             || !self.app_visual_offsets.is_empty()
             || !self.game_reveal_anims.is_empty()
             || !self.startup_done
+            || self.classic_music_moving
             || self.hub_music_hover_until.is_some()
             || self.pad_preview_until.is_some()
         {
@@ -3330,7 +3473,10 @@ impl KokoApp {
             .hub_music_hover_until
             .is_some_and(|until| Instant::now() < until);
         let music_wanted = self.config.settings.show_music_player
-            && (is_playing_now || in_grace || in_music_preview || hover_sticky);
+            && (is_playing_now
+                || (in_grace && self.media.is_some())
+                || in_music_preview
+                || hover_sticky);
         let music_icon_vis = ctx.animate_bool_with_time(
             egui::Id::new("hub_music_icon_vis"),
             music_wanted,
@@ -3448,27 +3594,11 @@ impl KokoApp {
                         .tint(glyph_col)
                         .paint_at(ui, icon_rect);
 
-                        let (batt_lbl, dot_col) = self.hub_controller_status();
-                        let dot_off = (8.5 + (pad_side - 19.5) * 0.25).clamp(7.0, 11.5);
-                        let dot_pos = Pos2::new(rect.center().x + dot_off, rect.center().y + dot_off - 1.0);
-                        ui.painter().circle_filled(
-                            dot_pos,
-                            3.6,
-                            mul_alpha(Color32::from_rgba_premultiplied(12, 15, 22, 230), eff_a),
-                        );
-                        ui.painter()
-                            .circle_filled(dot_pos, 2.3, mul_alpha(dot_col, eff_a));
-
                         if hov_t > 0.04 {
-                            let tip = match batt_lbl {
-                                Some(lbl) if lbl == "USB" => "Controller · Wired USB".to_string(),
-                                Some(lbl) => format!("Battery: {lbl}"),
-                                None => "Controller connected".to_string(),
-                            };
                             paint_hub_tooltip(
                                 ctx,
                                 Pos2::new(rect.center().x, rect.max.y + 8.0),
-                                &tip,
+                                "Controller connected",
                                 surface_style,
                                 clarity,
                                 hov_t * eff_a,
@@ -3597,6 +3727,16 @@ impl KokoApp {
                     }
                     if resp.clicked() {
                         let dur = self.media.as_ref().map(|m| m.duration_secs).unwrap_or(180.0);
+                        if let Some(m) = &mut self.media {
+                            m.playing = !m.playing;
+                            self.media_synced_at = Instant::now();
+                            if m.playing {
+                                self.music_has_been_active = true;
+                                self.music_playing_since_stop = None;
+                            } else {
+                                self.music_playing_since_stop = Some(Instant::now());
+                            }
+                        }
                         let _ = self
                             .media_cmd_tx
                             .send(MediaWorkerCmd::Command(MediaCommand::TogglePlayPause, dur));
@@ -3730,41 +3870,6 @@ impl KokoApp {
         );
         self.hub_icon_cache.insert(key, tex.clone());
         tex
-    }
-
-    fn hub_controller_status(&self) -> (Option<String>, Color32) {
-        if let Some(lbl) = self.notice.effective_battery_label(
-            self.config.settings.controller_battery_enabled,
-            self.config.settings.controller_usb_indicator,
-        ) {
-            return (Some(lbl.0), lbl.1);
-        }
-        if let Some(batt) = &self.pad_battery {
-            if batt.wired {
-                let label = if self.config.settings.controller_usb_indicator {
-                    Some("USB".to_string())
-                } else {
-                    None
-                };
-                return (label, Color32::from_rgb(125, 211, 252));
-            }
-            if let Some(pct) = batt.percent {
-                let col = if pct <= 15 {
-                    Color32::from_rgb(248, 113, 113)
-                } else if pct <= 35 {
-                    Color32::from_rgb(251, 191, 36)
-                } else {
-                    Color32::from_rgb(74, 222, 128)
-                };
-                let label = if self.config.settings.controller_battery_enabled {
-                    Some(format!("{pct}%"))
-                } else {
-                    None
-                };
-                return (label, col);
-            }
-        }
-        (None, Color32::from_rgb(74, 222, 128))
     }
 
     fn paint_background_layers(
@@ -4130,6 +4235,7 @@ impl KokoApp {
                         m.position_secs = 0.0;
                         self.media_synced_at = Instant::now();
                     }
+                    self.media_track_hold_until = Some(Instant::now() + Duration::from_millis(2500));
                 }
                 MediaCommand::SeekRatio(_) => {}
             }
@@ -4148,6 +4254,7 @@ fn spawn_media_watcher(
     let (snap_tx, snap_rx) = mpsc::channel::<Option<MediaInfo>>();
     thread::spawn(move || {
         let mut last_playing = false;
+        let mut last_title: Option<String> = None;
         loop {
             let active = enabled.load(Ordering::Relaxed) && !sleeping.load(Ordering::Relaxed);
             let wait = if !active {
@@ -4159,19 +4266,57 @@ fn spawn_media_watcher(
             };
             match cmd_rx.recv_timeout(wait) {
                 Ok(MediaWorkerCmd::Command(cmd, dur)) => {
+                    let is_skip = matches!(cmd, MediaCommand::Next | MediaCommand::Previous);
                     send_media_command(cmd, dur);
-                    thread::sleep(Duration::from_millis(220));
-                    if enabled.load(Ordering::Relaxed) && !sleeping.load(Ordering::Relaxed) {
-                        let next = read_system_media();
-                        last_playing = next.as_ref().is_some_and(|m| m.playing);
-                        let _ = snap_tx.send(next);
-                        ctx.request_repaint();
+                    if is_skip {
+                        let mut delivered = false;
+                        for delay_ms in [110u64, 160, 220, 300] {
+                            thread::sleep(Duration::from_millis(delay_ms));
+                            if !enabled.load(Ordering::Relaxed) || sleeping.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            if let Some(next) = read_system_media() {
+                                let title_changed = last_title.as_deref() != Some(next.title.as_str());
+                                if title_changed {
+                                    last_playing = next.playing;
+                                    last_title = Some(next.title.clone());
+                                    let _ = snap_tx.send(Some(next));
+                                    ctx.request_repaint();
+                                    delivered = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !delivered
+                            && enabled.load(Ordering::Relaxed)
+                            && !sleeping.load(Ordering::Relaxed)
+                        {
+                            if let Some(next) = read_system_media() {
+                                last_playing = next.playing;
+                                last_title = Some(next.title.clone());
+                                let _ = snap_tx.send(Some(next));
+                                ctx.request_repaint();
+                            }
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(180));
+                        if enabled.load(Ordering::Relaxed) && !sleeping.load(Ordering::Relaxed) {
+                            let next = read_system_media();
+                            last_playing = next.as_ref().is_some_and(|m| m.playing);
+                            if let Some(ref m) = next {
+                                last_title = Some(m.title.clone());
+                            }
+                            let _ = snap_tx.send(next);
+                            ctx.request_repaint();
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if enabled.load(Ordering::Relaxed) && !sleeping.load(Ordering::Relaxed) {
                         let next = read_system_media();
                         last_playing = next.as_ref().is_some_and(|m| m.playing);
+                        last_title = next.as_ref().map(|m| m.title.clone());
                         let _ = snap_tx.send(next);
                         ctx.request_repaint();
                     }
@@ -4279,8 +4424,6 @@ fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<P
         let mut stable_buttons = 0u16;
         let mut prev_stable = 0u16;
         let mut release_counts = [0u8; 16];
-        let mut last_batt: Option<BatteryStatus> = None;
-        let mut last_batt_poll = Instant::now() - Duration::from_secs(10);
 
         loop {
             if !enabled.load(Ordering::Relaxed) {
@@ -4290,12 +4433,10 @@ fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<P
                     stable_buttons = 0;
                     prev_stable = 0;
                     release_counts = [0u8; 16];
-                    last_batt = None;
                     let _ = tx.send(PadSnapshot {
                         connected: false,
                         buttons: 0,
                         pressed_edges: 0,
-                        battery: None,
                     });
                     ctx.request_repaint();
                 }
@@ -4310,12 +4451,10 @@ fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<P
                         stable_buttons = 0;
                         prev_stable = 0;
                         release_counts = [0u8; 16];
-                        last_batt = None;
                         let _ = tx.send(PadSnapshot {
                             connected: false,
                             buttons: 0,
                             pressed_edges: 0,
-                            battery: None,
                         });
                         ctx.request_repaint();
                     }
@@ -4329,8 +4468,6 @@ fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<P
                         stable_buttons = raw_buttons;
                         prev_stable = raw_buttons;
                         release_counts = [0u8; 16];
-                        last_batt = pad.battery_info();
-                        last_batt_poll = Instant::now();
                         notify_ui = true;
                     } else {
                         for bit_idx in 0..16 {
@@ -4351,23 +4488,12 @@ fn spawn_pad_watcher(ctx: egui::Context, enabled: Arc<AtomicBool>) -> Receiver<P
                             prev_stable = stable_buttons;
                             notify_ui = true;
                         }
-
-                        let refresh_ms = if pad.battery_scan_settled() { 6000 } else { 350 };
-                        if last_batt_poll.elapsed() >= Duration::from_millis(refresh_ms) {
-                            last_batt_poll = Instant::now();
-                            let next_batt = pad.battery_info();
-                            if next_batt != last_batt {
-                                last_batt = next_batt;
-                                notify_ui = true;
-                            }
-                        }
                     }
                     if notify_ui {
                         let _ = tx.send(PadSnapshot {
                             connected: true,
                             buttons: stable_buttons,
                             pressed_edges,
-                            battery: last_batt.clone(),
                         });
                         ctx.request_repaint();
                     }

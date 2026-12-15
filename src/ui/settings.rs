@@ -1570,8 +1570,6 @@ impl OpaqueSettingsState {
                             for (pos, lbl) in [
                                 (MusicPosition::TopRight, "Top Right"),
                                 (MusicPosition::TopLeft, "Top Left"),
-                                (MusicPosition::BesideApps, "Next to Apps"),
-                                (MusicPosition::AboveApps, "Above Apps"),
                             ] {
                                 if choice_chip(ui, pal, s.music_position == pos, lbl).clicked() {
                                     s.music_position = pos;
@@ -1607,36 +1605,16 @@ impl OpaqueSettingsState {
                 });
 
                 section_card(ui, pal, "STATUS & INDICATORS", |ui| {
-                    let compact_lbl = if s.top_hub_enabled {
-                        "Show active joystick icon in Hub Center"
-                    } else {
-                        "Keep compact active joystick badge"
-                    };
-                    changed |= ui
-                        .checkbox(&mut s.controller_compact_idle, compact_lbl)
-                        .changed();
-                    ui.add_enabled_ui(!s.top_hub_enabled, |ui| {
+                    ui.add_enabled_ui(s.controller_enabled, |ui| {
                         changed |= ui
                             .checkbox(
-                                &mut s.controller_notify_enabled,
-                                "Show connection banner toast (classic mode only)",
+                                &mut s.controller_compact_idle,
+                                "Show active joystick icon when connected",
                             )
                             .changed();
                     });
-                    changed |= ui
-                        .checkbox(
-                            &mut s.controller_battery_enabled,
-                            "Show controller battery percentage",
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut s.controller_usb_indicator,
-                            "Show USB indicator when wired",
-                        )
-                        .changed();
                     ui.add_space(6.0);
-                    if ui.button("Preview connect animation & sound").clicked() {
+                    if ui.button("Preview connect icon & sound").clicked() {
                         self.preview_controller_requested = true;
                     }
                 });

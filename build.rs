@@ -37,10 +37,12 @@ fn render_koko_bgra_bottom_up(sz: usize) -> Vec<u8> {
                     let bg_cov = ((-d_bg / aa_w) + 0.5).clamp(0.0, 1.0);
                     let grad = ((y + 1.0) * 0.5).clamp(0.0, 1.0);
                     let rim = (-d_bg).clamp(0.0, 0.065) / 0.065;
-                    let rim_boost = (1.0 - rim) * 0.14;
-                    let bg_r = (0.11 - grad * 0.05 + rim_boost).clamp(0.0, 1.0);
-                    let bg_g = (0.14 - grad * 0.06 + rim_boost).clamp(0.0, 1.0);
-                    let bg_b = (0.22 - grad * 0.08 + rim_boost * 1.2).clamp(0.0, 1.0);
+                    let rim_boost = (1.0 - rim) * 0.10;
+                    let shade = (0.5 - grad) * 0.06;
+                    // Fern Green (#4F7942) background with subtle depth and crisp white "K"
+                    let bg_r = (0.3098 + shade * 0.70 + rim_boost * 0.85).clamp(0.0, 1.0);
+                    let bg_g = (0.4745 + shade * 0.90 + rim_boost * 1.05).clamp(0.0, 1.0);
+                    let bg_b = (0.2588 + shade * 0.60 + rim_boost * 0.75).clamp(0.0, 1.0);
 
                     let mut pr = bg_r * bg_cov;
                     let mut pg = bg_g * bg_cov;

@@ -9,10 +9,12 @@ mod win_impl {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use windows::core::{GUID, HRESULT, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH, POINT, RECT};
+    use windows::Win32::Foundation::{
+        CloseHandle, BOOL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
         DeleteObject, GetDC, GetDeviceCaps, GetDIBits, GetMonitorInfoW, GetObjectW,
         MonitorFromPoint, MonitorFromWindow, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
@@ -34,10 +36,13 @@ mod win_impl {
         SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, FindWindowW, GetClassNameW, GetForegroundWindow, GetIconInfo,
-        GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, IsZoomed, GWL_EXSTYLE, HICON, ICONINFO, SW_SHOWNORMAL, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        CallWindowProcW, DefWindowProcW, DestroyIcon, EnumWindows, FindWindowW, GetClassNameW,
+        GetForegroundWindow, GetIconInfo, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+        SetWindowLongPtrW, SetWindowPos, GWLP_WNDPROC, GWL_EXSTYLE, HICON, HWND_BOTTOM, ICONINFO,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WINDOWPOS,
+        WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -236,6 +241,131 @@ mod win_impl {
                         let _ = tb.DeleteTab(hwnd);
                     }
                 }
+            }
+        }
+    }
+
+    static KOKO_OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static ORIG_OVERLAY_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static PIN_OVERLAY_BOTTOM: AtomicBool = AtomicBool::new(false);
+    static OVERLAY_SUBCLASSED: AtomicBool = AtomicBool::new(false);
+
+    struct EnumOverlayCtx {
+        own_pid: u32,
+        found: isize,
+    }
+
+    unsafe extern "system" fn enum_overlay_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumOverlayCtx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == ctx.own_pid {
+            let mut buf = [0u16; MAX_PATH as usize];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]);
+                if title == "Koko" {
+                    ctx.found = hwnd.0 as isize;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe fn find_own_overlay_hwnd() -> Option<HWND> {
+        let cached = KOKO_OVERLAY_HWND.load(Ordering::Relaxed);
+        if cached != 0 {
+            return Some(HWND(cached as *mut c_void));
+        }
+        let mut ctx = EnumOverlayCtx {
+            own_pid: GetCurrentProcessId(),
+            found: 0,
+        };
+        let _ = EnumWindows(Some(enum_overlay_cb), LPARAM(&mut ctx as *mut _ as isize));
+        if ctx.found != 0 {
+            KOKO_OVERLAY_HWND.store(ctx.found, Ordering::Relaxed);
+            Some(HWND(ctx.found as *mut c_void))
+        } else {
+            None
+        }
+    }
+
+    unsafe extern "system" fn overlay_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_WINDOWPOSCHANGING && PIN_OVERLAY_BOTTOM.load(Ordering::Relaxed) && lparam.0 != 0
+        {
+            let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+            if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
+                wp.hwndInsertAfter = HWND_BOTTOM;
+            }
+        }
+        let orig = ORIG_OVERLAY_WNDPROC.load(Ordering::Relaxed);
+        if orig != 0 {
+            let prev: WNDPROC = Some(std::mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(orig));
+            CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    pub fn sync_overlay_bottom_pin(pin_bottom: bool) {
+        let prev_pin = PIN_OVERLAY_BOTTOM.swap(pin_bottom, Ordering::Relaxed);
+        unsafe {
+            let Some(hwnd) = find_own_overlay_hwnd() else {
+                return;
+            };
+            let mut just_subclassed = false;
+            if !OVERLAY_SUBCLASSED.load(Ordering::Relaxed) {
+                let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+                let new_proc = overlay_wndproc as *const () as usize as isize;
+                if prev != 0
+                    && prev != new_proc
+                    && OVERLAY_SUBCLASSED
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    ORIG_OVERLAY_WNDPROC.store(prev, Ordering::SeqCst);
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc);
+                    just_subclassed = true;
+                }
+            }
+            if pin_bottom && (!prev_pin || just_subclassed) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn pin_overlay_to_bottom_now() {
+        if !PIN_OVERLAY_BOTTOM.load(Ordering::Relaxed) {
+            return;
+        }
+        unsafe {
+            if let Some(hwnd) = find_own_overlay_hwnd() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
     }
@@ -1182,6 +1312,8 @@ mod win_impl {
     pub fn taskbar_work_insets_px() -> (i32, i32, i32, i32) { (0, 0, 0, 0) }
     pub fn apply_rounded_corners_by_title(_title: &str) -> bool { true }
     pub fn set_taskbar_visible(_visible: bool) {}
+    pub fn sync_overlay_bottom_pin(_pin_bottom: bool) {}
+    pub fn pin_overlay_to_bottom_now() {}
     pub fn desktop_in_front() -> bool { true }
     pub fn is_fullscreen_busy() -> bool { false }
     pub fn is_taskbar_autohide() -> bool { false }
