@@ -4,11 +4,11 @@ mod accent;
 mod audio;
 mod catalog;
 mod config;
+mod icon_pipeline;
 mod live_wallpaper;
 mod media;
 mod steam;
 mod ui;
-mod weather;
 mod windows_api;
 mod xinput_pad;
 
@@ -24,6 +24,7 @@ fn main() -> eframe::Result<()> {
     let paths = AppPaths::resolve();
     let crash_log = paths.config_file.with_file_name("koko_crash.log");
     std::panic::set_hook(Box::new(move |info| {
+        windows_api::stop_tray();
         windows_api::restore_desktop_icons_on_exit();
         let msg = format!("{info}\n");
         let _ = std::fs::OpenOptions::new()
@@ -52,7 +53,7 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_maximized(true);
     }
     let options = eframe::NativeOptions {
-        multisampling: 4,
+        multisampling: 0,
         depth_buffer: 0,
         stencil_buffer: 0,
         viewport,

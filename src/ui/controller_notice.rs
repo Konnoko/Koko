@@ -1,147 +1,224 @@
 use eframe::egui::ColorImage;
 
-pub const HUB_GAMEPAD_PNG: &[u8] = include_bytes!("../../assets/hub_icons/hub_gamepad.png");
-
-#[inline]
-fn srgb_u8_to_linear(v: u8) -> f32 {
-    let s = f32::from(v) / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HubGlyphKind {
+    HomeShell,
+    HomeArrowUp,
+    Gamepad,
+    Gear,
+    CircleMask,
+    DesktopDots,
 }
 
 #[inline]
-fn linear_to_srgb_01(v: f32) -> f32 {
-    let c = v.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 {
-        12.92 * c
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 1e-6 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
     } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-#[inline]
-fn lanczos3(x: f32) -> f32 {
-    let ax = x.abs();
-    if ax < 1e-6 {
-        1.0
-    } else if ax >= 3.0 {
         0.0
-    } else {
-        let px = std::f32::consts::PI * x;
-        (3.0 * px.sin() * (px / 3.0).sin()) / (px * px)
+    };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+#[inline]
+fn sd_polyline_dist(px: f32, py: f32, pts: &[[f32; 2]], closed: bool) -> f32 {
+    let mut best = f32::MAX;
+    if pts.len() < 2 {
+        return best;
+    }
+    for w in pts.windows(2) {
+        let d = sd_segment(px, py, w[0][0], w[0][1], w[1][0], w[1][1]);
+        if d < best {
+            best = d;
+        }
+    }
+    if closed {
+        let a = pts[pts.len() - 1];
+        let b = pts[0];
+        let d = sd_segment(px, py, a[0], a[1], b[0], b[1]);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+#[inline]
+fn push_quad(out: &mut Vec<[f32; 2]>, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], steps: usize) {
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let u = 1.0 - t;
+        out.push([
+            u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0],
+            u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1],
+        ]);
     }
 }
 
-/// Decodes an embedded RGBA PNG and resamples it in premultiplied linear-light space using
-/// Lanczos3 directly to the exact physical pixel size (`1:1`), eliminating OpenGL minification aliasing.
-pub fn load_embedded_png_icon_for_px(bytes: &[u8], target_px: u32) -> ColorImage {
-    let img = image::load_from_memory(bytes).expect("valid embedded hub icon PNG");
-    let src = img.to_rgba8();
-    let sw = src.width() as usize;
-    let sh = src.height() as usize;
-    let dst_sz = target_px.clamp(12, 128) as usize;
-    if sw == dst_sz && sh == dst_sz {
-        return ColorImage::from_rgba_unmultiplied([sw, sh], src.as_raw());
+#[inline]
+fn push_cubic(
+    out: &mut Vec<[f32; 2]>,
+    p0: [f32; 2],
+    p1: [f32; 2],
+    p2: [f32; 2],
+    p3: [f32; 2],
+    steps: usize,
+) {
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        out.push([
+            u2 * u * p0[0] + 3.0 * u2 * t * p1[0] + 3.0 * u * t2 * p2[0] + t2 * t * p3[0],
+            u2 * u * p0[1] + 3.0 * u2 * t * p1[1] + 3.0 * u * t2 * p2[1] + t2 * t * p3[1],
+        ]);
+    }
+}
+
+/// Builds the Fluent Minimal unfilled house outline with soft rounded corners (24x24 space).
+fn build_home_shell_pts() -> Vec<[f32; 2]> {
+    let mut pts = Vec::with_capacity(64);
+    pts.push([10.9, 4.95]);
+    push_quad(&mut pts, [10.9, 4.95], [12.0, 4.05], [13.1, 4.95], 10);
+    pts.push([19.25, 9.55]);
+    push_quad(&mut pts, [19.25, 9.55], [20.1, 10.2], [20.1, 11.3], 10);
+    pts.push([20.1, 18.0]);
+    push_quad(&mut pts, [20.1, 18.0], [20.1, 20.1], [18.0, 20.1], 12);
+    pts.push([6.0, 20.1]);
+    push_quad(&mut pts, [6.0, 20.1], [3.9, 20.1], [3.9, 18.0], 12);
+    pts.push([3.9, 11.3]);
+    push_quad(&mut pts, [3.9, 11.3], [3.9, 10.2], [4.75, 9.55], 10);
+    pts
+}
+
+/// Builds the Fluent Minimal modern curved buttonless controller contour (24x24 space).
+fn build_gamepad_pts() -> Vec<[f32; 2]> {
+    let mut pts = Vec::with_capacity(192);
+    let p0 = [6.3, 7.6];
+    pts.push(p0);
+    push_cubic(&mut pts, p0, [7.5, 6.9], [8.95, 7.1], [10.0, 7.4], 16);
+    pts.push([14.0, 7.4]);
+    push_cubic(&mut pts, [14.0, 7.4], [15.05, 7.1], [16.5, 6.9], [17.7, 7.6], 16);
+    push_cubic(&mut pts, [17.7, 7.6], [19.3, 8.5], [20.2, 10.1], [20.6, 12.15], 20);
+    pts.push([21.15, 15.6]);
+    push_cubic(&mut pts, [21.15, 15.6], [21.45, 17.45], [20.55, 19.0], [19.0, 19.15], 20);
+    push_cubic(&mut pts, [19.0, 19.15], [17.55, 19.3], [16.45, 18.3], [15.75, 16.9], 18);
+    pts.push([15.1, 15.45]);
+    push_cubic(&mut pts, [15.1, 15.45], [14.7, 14.6], [14.1, 14.25], [13.2, 14.25], 14);
+    pts.push([10.8, 14.25]);
+    push_cubic(&mut pts, [10.8, 14.25], [9.9, 14.25], [9.3, 14.6], [8.9, 15.45], 14);
+    pts.push([8.25, 16.9]);
+    push_cubic(&mut pts, [8.25, 16.9], [7.55, 18.3], [6.45, 19.3], [5.0, 19.15], 18);
+    push_cubic(&mut pts, [5.0, 19.15], [3.45, 19.0], [2.55, 17.45], [2.85, 15.6], 20);
+    pts.push([3.4, 12.15]);
+    push_cubic(&mut pts, [3.4, 12.15], [3.8, 10.1], [4.7, 8.5], p0, 20);
+    pts
+}
+
+/// Exact Inigo Quilez signed distance to a regular pointy-top hexagon centered at origin.
+#[inline]
+fn sd_hexagon_pointy(px: f32, py: f32, r: f32) -> f32 {
+    let kx = -0.866_025_4_f32;
+    let ky = 0.5_f32;
+    let kz = 0.577_350_27_f32;
+    let mut x = py.abs();
+    let mut y = px.abs();
+    let d = 2.0 * (kx * x + ky * y).min(0.0);
+    x -= d * kx;
+    y -= d * ky;
+    x -= x.clamp(-kz * r, kz * r);
+    y -= r;
+    (x * x + y * y).sqrt() * y.signum()
+}
+
+/// Generates a pure-white anti-aliased RGBA texture using exact Euclidean SDF math.
+/// Eliminates PNG minification blur, double-alpha line joints, and polygonal circle edges.
+pub fn rasterize_hub_icon_sdf(kind: HubGlyphKind, size_px: u32) -> ColorImage {
+    let sz = size_px.clamp(24, 192) as usize;
+    let sf = sz as f32;
+    let scale = 24.0 / sf; // viewBox units per pixel
+    let inv_scale = sf / 24.0; // pixels per viewBox unit
+
+    let mut pixels = Vec::with_capacity(sz * sz * 4);
+
+    if kind == HubGlyphKind::CircleMask {
+        let half = sf * 0.5;
+        let radius = half - 2.0; // clean 2px transparent guard band to avoid GL edge clamp
+        for y in 0..sz {
+            let dy = y as f32 + 0.5 - half;
+            for x in 0..sz {
+                let dx = x as f32 + 0.5 - half;
+                let dist = dx.hypot(dy) - radius;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                let a = (cov * 255.0).round() as u8;
+                pixels.push(255);
+                pixels.push(255);
+                pixels.push(255);
+                pixels.push(a);
+            }
+        }
+        return ColorImage::from_rgba_unmultiplied([sz, sz], &pixels);
     }
 
-    let raw = src.as_raw();
-    let mut lin = vec![[0.0_f32; 4]; sw * sh];
-    for (i, px) in raw.chunks_exact(4).enumerate() {
-        let a = f32::from(px[3]) / 255.0;
-        if a > 0.0 {
-            lin[i] = [
-                srgb_u8_to_linear(px[0]) * a,
-                srgb_u8_to_linear(px[1]) * a,
-                srgb_u8_to_linear(px[2]) * a,
-                a,
-            ];
+    let stroke_w = 1.9_f32;
+    let half_sw = stroke_w * 0.5;
+
+    let poly = match kind {
+        HubGlyphKind::HomeShell => Some((build_home_shell_pts(), true)),
+        HubGlyphKind::Gamepad => Some((build_gamepad_pts(), true)),
+        _ => None,
+    };
+
+    for y in 0..sz {
+        let vy = (y as f32 + 0.5) * scale;
+        for x in 0..sz {
+            let vx = (x as f32 + 0.5) * scale;
+            let sdf_vb = match kind {
+                HubGlyphKind::HomeShell | HubGlyphKind::Gamepad => {
+                    let (ref pts, closed) = poly.as_ref().unwrap();
+                    sd_polyline_dist(vx, vy, pts, *closed) - half_sw
+                }
+                HubGlyphKind::HomeArrowUp => {
+                    // Drawn at 0.62x inside the house; compensate stroke width (1.85 / 0.62 ~= 2.95)
+                    // so the arrow line weight matches the house shell exactly.
+                    let arrow_half_sw = 2.95_f32 * 0.5;
+                    let d_stem = sd_segment(vx, vy, 12.0, 16.8, 12.0, 7.8);
+                    let d_l = sd_segment(vx, vy, 7.6, 12.0, 12.0, 7.6);
+                    let d_r = sd_segment(vx, vy, 16.4, 12.0, 12.0, 7.6);
+                    d_stem.min(d_l).min(d_r) - arrow_half_sw
+                }
+                HubGlyphKind::Gear => {
+                    // Fluent Minimal rounded hexagon nut with crisp circular center bore.
+                    let d_hex = (sd_hexagon_pointy(vx - 12.0, vy - 12.0, 5.75) - 1.65).abs();
+                    let d_bore = ((vx - 12.0).hypot(vy - 12.0) - 3.05).abs();
+                    d_hex.min(d_bore) - half_sw
+                }
+                HubGlyphKind::DesktopDots => {
+                    // Clean 2x2 grid of filled circles for the floating "Return to Koko" button.
+                    let r = 2.4_f32;
+                    let d0 = (vx - 8.25).hypot(vy - 8.25);
+                    let d1 = (vx - 15.75).hypot(vy - 8.25);
+                    let d2 = (vx - 8.25).hypot(vy - 15.75);
+                    let d3 = (vx - 15.75).hypot(vy - 15.75);
+                    d0.min(d1).min(d2).min(d3) - r
+                }
+                HubGlyphKind::CircleMask => unreachable!(),
+            };
+            let dist_px = sdf_vb * inv_scale;
+            let cov = (0.5 - dist_px).clamp(0.0, 1.0);
+            let a = (cov * 255.0).round() as u8;
+            pixels.push(255);
+            pixels.push(255);
+            pixels.push(255);
+            pixels.push(a);
         }
     }
 
-    let scale_x = sw as f32 / dst_sz as f32;
-    let scale_y = sh as f32 / dst_sz as f32;
-    let sup_x = 3.0 * scale_x.max(1.0);
-    let sup_y = 3.0 * scale_y.max(1.0);
-    let inv_kx = 1.0 / scale_x.max(1.0);
-    let inv_ky = 1.0 / scale_y.max(1.0);
-
-    let mut tmp = vec![[0.0_f32; 4]; dst_sz * sh];
-    for y in 0..sh {
-        let row = y * sw;
-        let out_row = y * dst_sz;
-        for dx in 0..dst_sz {
-            let cx = (dx as f32 + 0.5) * scale_x - 0.5;
-            let x0 = (cx - sup_x).floor().max(0.0) as usize;
-            let x1 = ((cx + sup_x).ceil() as isize).min(sw as isize - 1).max(0) as usize;
-            let mut acc = [0.0_f32; 4];
-            let mut wsum = 0.0_f32;
-            for sx in x0..=x1 {
-                let w = lanczos3((sx as f32 - cx) * inv_kx);
-                if w != 0.0 {
-                    let p = lin[row + sx];
-                    acc[0] += p[0] * w;
-                    acc[1] += p[1] * w;
-                    acc[2] += p[2] * w;
-                    acc[3] += p[3] * w;
-                    wsum += w;
-                }
-            }
-            if wsum > 1e-6 {
-                let inv = 1.0 / wsum;
-                tmp[out_row + dx] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
-            }
-        }
-    }
-
-    let mut pixels = Vec::with_capacity(dst_sz * dst_sz);
-    for dy in 0..dst_sz {
-        let cy = (dy as f32 + 0.5) * scale_y - 0.5;
-        let y0 = (cy - sup_y).floor().max(0.0) as usize;
-        let y1 = ((cy + sup_y).ceil() as isize).min(sh as isize - 1).max(0) as usize;
-        for dx in 0..dst_sz {
-            let mut acc = [0.0_f32; 4];
-            let mut wsum = 0.0_f32;
-            for sy in y0..=y1 {
-                let w = lanczos3((sy as f32 - cy) * inv_ky);
-                if w != 0.0 {
-                    let p = tmp[sy * dst_sz + dx];
-                    acc[0] += p[0] * w;
-                    acc[1] += p[1] * w;
-                    acc[2] += p[2] * w;
-                    acc[3] += p[3] * w;
-                    wsum += w;
-                }
-            }
-            if wsum > 1e-6 {
-                let inv = 1.0 / wsum;
-                let lr = (acc[0] * inv).clamp(0.0, 1.0);
-                let lg = (acc[1] * inv).clamp(0.0, 1.0);
-                let lb = (acc[2] * inv).clamp(0.0, 1.0);
-                let a = (acc[3] * inv).clamp(0.0, 1.0);
-                let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-                if a_u8 == 0 || a < 1e-4 {
-                    pixels.push(eframe::egui::Color32::TRANSPARENT);
-                } else {
-                    let sr = linear_to_srgb_01(lr / a) * a;
-                    let sg = linear_to_srgb_01(lg / a) * a;
-                    let sb = linear_to_srgb_01(lb / a) * a;
-                    let r_u8 = (sr * 255.0).round().clamp(0.0, f32::from(a_u8)) as u8;
-                    let g_u8 = (sg * 255.0).round().clamp(0.0, f32::from(a_u8)) as u8;
-                    let b_u8 = (sb * 255.0).round().clamp(0.0, f32::from(a_u8)) as u8;
-                    pixels.push(eframe::egui::Color32::from_rgba_premultiplied(
-                        r_u8, g_u8, b_u8, a_u8,
-                    ));
-                }
-            } else {
-                pixels.push(eframe::egui::Color32::TRANSPARENT);
-            }
-        }
-    }
-    ColorImage {
-        size: [dst_sz, dst_sz],
-        pixels,
-    }
+    ColorImage::from_rgba_unmultiplied([sz, sz], &pixels)
 }

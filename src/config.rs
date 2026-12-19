@@ -38,32 +38,6 @@ impl Default for IconColorStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MusicPosition {
-    TopRight,
-    TopLeft,
-}
-
-impl<'de> Deserialize<'de> for MusicPosition {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Ok(match raw.as_str() {
-            "top_left" => Self::TopLeft,
-            _ => Self::TopRight,
-        })
-    }
-}
-
-impl Default for MusicPosition {
-    fn default() -> Self {
-        Self::TopRight
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsTheme {
@@ -93,18 +67,13 @@ impl Default for WallpaperFit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SurfaceStyle {
-    #[serde(alias = "steam", alias = "glass", alias = "acrylic", alias = "frosted")]
-    FrostedAcrylic,
-    #[serde(alias = "xbox_series")]
-    SolidMatte,
-}
-
-impl Default for SurfaceStyle {
-    fn default() -> Self {
-        Self::FrostedAcrylic
+fn snap_wallpaper_fps(fps: u8) -> u8 {
+    if fps < 38 {
+        30
+    } else if fps < 53 {
+        45
+    } else {
+        60
     }
 }
 
@@ -117,17 +86,16 @@ pub struct LauncherSettings {
 
     // Appearance & Theme
     pub settings_theme: SettingsTheme,
-    pub surface_style: SurfaceStyle,
     pub sync_accent_with_wallpaper: bool,
     pub custom_accent_rgb: [u8; 3],
     pub bg_brightness: i32,
     pub ui_clarity: u8,
+    pub surface_opacity: u8,
     pub taskbar_distance: i32,
     pub icon_roundness: u8,
     pub hide_separator: bool,
 
     // Hub Center & Startup
-    pub top_hub_enabled: bool,
     pub hub_icon_scale: u16,
     pub startup_animation_enabled: bool,
     pub hide_desktop_hint: bool,
@@ -141,38 +109,33 @@ pub struct LauncherSettings {
     pub live_wallpaper_volume: u8,
     pub live_wallpaper_muted: bool,
     pub live_wallpaper_pause_hidden: bool,
+    pub live_wallpaper_convert_1080p30: bool,
 
     // Applications
     pub hide_applications: bool,
     pub hide_applications_label: bool,
     pub app_icon_size: u16,
-    pub app_hover_zoom: u16,
     pub app_icon_style: IconColorStyle,
     pub app_icon_glass_bg: bool,
+    pub matched_color_transparent: bool,
+    pub auto_stylize_icons: bool,
     pub app_two_rows: bool,
+    pub app_dock_centered: bool,
 
     // Games
+    pub hide_games: bool,
     pub game_cover_width: u16,
     pub game_hover_zoom: u16,
     #[allow(dead_code)]
     pub game_grid_rows: u8,
     pub game_visible_limit: u16,
 
-    // Weather
-    pub show_weather: bool,
-    pub weather_show_city: bool,
-    pub weather_font_size: u8,
-    pub weather_unit: String,
-    pub weather_city: String,
-    pub weather_provider: String,
-    pub weather_interval_min: u16,
-
     // Music
     pub show_music_player: bool,
-    pub music_position: MusicPosition,
 
     // Controller
     pub controller_enabled: bool,
+    #[allow(dead_code)]
     pub controller_compact_idle: bool,
     pub controller_sound_enabled: bool,
     pub controller_reorder_enabled: bool,
@@ -185,15 +148,14 @@ impl Default for LauncherSettings {
             fill_autohide_taskbar: true,
             eco_sleep_enabled: true,
             settings_theme: SettingsTheme::Auto,
-            surface_style: SurfaceStyle::FrostedAcrylic,
             sync_accent_with_wallpaper: true,
             custom_accent_rgb: [37, 99, 235],
             bg_brightness: 0,
             ui_clarity: 0,
+            surface_opacity: 88,
             taskbar_distance: 0,
             icon_roundness: 20,
             hide_separator: true,
-            top_hub_enabled: true,
             hub_icon_scale: 100,
             startup_animation_enabled: true,
             hide_desktop_hint: false,
@@ -205,26 +167,22 @@ impl Default for LauncherSettings {
             live_wallpaper_volume: 25,
             live_wallpaper_muted: false,
             live_wallpaper_pause_hidden: true,
+            live_wallpaper_convert_1080p30: true,
             hide_applications: false,
             hide_applications_label: false,
             app_icon_size: 40,
-            app_hover_zoom: 10,
             app_icon_style: IconColorStyle::Color,
             app_icon_glass_bg: false,
+            matched_color_transparent: false,
+            auto_stylize_icons: true,
             app_two_rows: false,
+            app_dock_centered: false,
+            hide_games: false,
             game_cover_width: 300,
             game_hover_zoom: 5,
             game_grid_rows: 1,
             game_visible_limit: 0,
-            show_weather: true,
-            weather_show_city: false,
-            weather_font_size: 16,
-            weather_unit: "C".to_string(),
-            weather_city: String::new(),
-            weather_provider: "wttr".to_string(),
-            weather_interval_min: 30,
             show_music_player: true,
-            music_position: MusicPosition::TopRight,
             controller_enabled: true,
             controller_compact_idle: true,
             controller_sound_enabled: true,
@@ -246,7 +204,9 @@ pub struct AppPaths {
     pub covers_dir: PathBuf,
     pub custom_covers_dir: PathBuf,
     pub icons_dir: PathBuf,
+    pub icon_overrides_file: PathBuf,
     pub shortcuts_dir: PathBuf,
+    pub live_wallpapers_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -258,16 +218,20 @@ impl AppPaths {
         let custom_covers_dir = data_dir.join("custom_covers");
         let icons_dir = data_dir.join("icons");
         let shortcuts_dir = data_dir.join("Shortcuts");
+        let live_wallpapers_dir = data_dir.join("Live Wallpapers");
         let _ = fs::create_dir_all(&covers_dir);
         let _ = fs::create_dir_all(&custom_covers_dir);
         let _ = fs::create_dir_all(&icons_dir);
         let _ = fs::create_dir_all(&shortcuts_dir);
+        let _ = fs::create_dir_all(&live_wallpapers_dir);
         Self {
             config_file: data_dir.join("tiles_config.json"),
             covers_dir,
             custom_covers_dir,
             icons_dir,
+            icon_overrides_file: data_dir.join("icon_overrides.json"),
             shortcuts_dir,
+            live_wallpapers_dir,
         }
     }
 }
@@ -282,6 +246,8 @@ impl LauncherConfig {
             if !has_onboarding_flag && (!cfg.apps.is_empty() || !cfg.steam_games.is_empty()) {
                 cfg.settings.onboarding_completed = true;
             }
+            cfg.settings.live_wallpaper_fps = snap_wallpaper_fps(cfg.settings.live_wallpaper_fps);
+            cfg.settings.surface_opacity = cfg.settings.surface_opacity.clamp(0, 100);
             return cfg;
         }
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -302,6 +268,8 @@ impl LauncherConfig {
         if !has_onboarding_flag && (!apps.is_empty() || !steam_games.is_empty()) {
             settings.onboarding_completed = true;
         }
+        settings.live_wallpaper_fps = snap_wallpaper_fps(settings.live_wallpaper_fps);
+        settings.surface_opacity = settings.surface_opacity.clamp(0, 100);
         Self {
             apps,
             steam_games,

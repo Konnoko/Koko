@@ -1,20 +1,26 @@
-use crate::accent::accent_contrast_ink;
+use crate::accent::{accent_contrast_ink, adapt_accent_for_theme};
 use crate::config::{
-    copy_asset_to_dir, AppPaths, IconColorStyle, LauncherConfig, MusicPosition, SettingsTheme,
-    SurfaceStyle, TileItem, WallpaperFit,
+    copy_asset_to_dir, AppPaths, IconColorStyle, LauncherConfig, SettingsTheme, TileItem, WallpaperFit,
 };
-use crate::live_wallpaper::LiveStatus;
+use crate::live_wallpaper::{
+    fit_dims_1080p, import_to_live_wallpapers_dir, is_above_1080p, next_live_wallpaper_path,
+    probe_video_dimensions, start_1080p30_transcode, LiveStatus, LiveTranscodeHandle,
+};
 use crate::steam::{fetch_steam_cover, import_new_steam_games};
 use crate::ui::onboarding::{CatalogPickerModal, PickerOutcome};
-use crate::weather::{weather_provider_label, WeatherData, WEATHER_PROVIDERS};
 use crate::windows_api::{
-    discover_browsers, is_start_with_windows_enabled, persist_shortcut_in_koko,
-    set_start_with_windows,
+    discover_browsers, extract_video_thumbnail_rgba, is_start_with_windows_enabled,
+    open_folder_in_explorer, persist_shortcut_in_koko, set_start_with_windows,
 };
-use eframe::egui::{self, Color32, Rect, RichText, Rounding, Stroke, Vec2};
-use std::path::Path;
+use eframe::egui::{
+    self, Color32, ColorImage, Pos2, Rect, RichText, Rounding, Stroke, TextureHandle,
+    TextureOptions, Vec2,
+};
+use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -24,21 +30,19 @@ pub enum SettingsTab {
     HubCenter,
     Applications,
     Games,
-    Weather,
     Music,
     Controller,
     Hidden,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::LiveWallpaper,
         Self::HubCenter,
         Self::Applications,
         Self::Games,
-        Self::Weather,
         Self::Music,
         Self::Controller,
         Self::Hidden,
@@ -52,7 +56,6 @@ impl SettingsTab {
             Self::HubCenter => "Hub Center",
             Self::Applications => "Applications",
             Self::Games => "Games",
-            Self::Weather => "Weather",
             Self::Music => "Music",
             Self::Controller => "Controller",
             Self::Hidden => "Hidden items",
@@ -106,15 +109,26 @@ impl EditTileModal {
         }
     }
 
-    pub fn new_app() -> Self {
-        Self {
-            is_game: false,
-            edit_index: None,
-            name: String::new(),
-            path: String::new(),
-            icon: String::new(),
-            status: String::new(),
-            searching_cover: false,
+    pub fn new_app(existing: Option<(usize, &TileItem)>) -> Self {
+        match existing {
+            Some((idx, item)) => Self {
+                is_game: false,
+                edit_index: Some(idx),
+                name: item.name.clone(),
+                path: item.path.clone(),
+                icon: item.icon.clone(),
+                status: String::new(),
+                searching_cover: false,
+            },
+            None => Self {
+                is_game: false,
+                edit_index: None,
+                name: String::new(),
+                path: String::new(),
+                icon: String::new(),
+                status: String::new(),
+                searching_cover: false,
+            },
         }
     }
 }
@@ -129,8 +143,16 @@ pub struct OpaqueSettingsState {
     pub picker_modal: Option<CatalogPickerModal>,
     pub add_choice_open: bool,
     pub preview_controller_requested: bool,
-    pub weather_refresh_requested: bool,
     pub quit_requested: bool,
+    pub live_probe_path: String,
+    pub live_probe_size: Option<[u32; 2]>,
+    pub live_next_dest_preview: Option<PathBuf>,
+    pub live_probe_rx: Option<Receiver<(String, Option<[u32; 2]>, PathBuf)>>,
+    pub live_auto_converted_path: String,
+    pub live_transcode: Option<LiveTranscodeHandle>,
+    pub live_gallery_thumbnails: HashMap<String, (TextureHandle, [u32; 2])>,
+    pub live_gallery_thumb_rx: Option<Receiver<(String, Option<ColorImage>)>>,
+    pub live_gallery_loading: HashSet<String>,
 }
 
 impl Default for OpaqueSettingsState {
@@ -145,8 +167,16 @@ impl Default for OpaqueSettingsState {
             picker_modal: None,
             add_choice_open: false,
             preview_controller_requested: false,
-            weather_refresh_requested: false,
             quit_requested: false,
+            live_probe_path: String::new(),
+            live_probe_size: None,
+            live_next_dest_preview: None,
+            live_probe_rx: None,
+            live_auto_converted_path: String::new(),
+            live_transcode: None,
+            live_gallery_thumbnails: HashMap::new(),
+            live_gallery_thumb_rx: None,
+            live_gallery_loading: HashSet::new(),
         }
     }
 }
@@ -327,6 +357,56 @@ pub(crate) fn opaque_frame(pal: ThemePalette) -> egui::Frame {
         .inner_margin(egui::Margin::same(16.0))
 }
 
+pub(crate) fn paint_settings_wallpaper_preview(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex: &TextureHandle,
+    media_size: Option<[u32; 2]>,
+    fit: WallpaperFit,
+) {
+    let [tw, th] = tex.size();
+    let [vw, vh] = media_size.unwrap_or([tw as u32, th as u32]);
+    let vw = (vw.max(1)) as f32;
+    let vh = (vh.max(1)) as f32;
+    let rw = rect.width().max(1.0);
+    let rh = rect.height().max(1.0);
+    let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let tint = Color32::WHITE;
+
+    match fit {
+        WallpaperFit::Stretch => {
+            painter.image(tex.id(), rect, full_uv, tint);
+        }
+        WallpaperFit::Cover => {
+            let v_aspect = vw / vh;
+            let r_aspect = rw / rh;
+            let uv = if v_aspect > r_aspect {
+                let u_span = (r_aspect / v_aspect).clamp(0.01, 1.0);
+                let u0 = (1.0 - u_span) * 0.5;
+                Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u0 + u_span, 1.0))
+            } else {
+                let v_span = (v_aspect / r_aspect).clamp(0.01, 1.0);
+                let v0 = (1.0 - v_span) * 0.5;
+                Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, v0 + v_span))
+            };
+            painter.image(tex.id(), rect, uv, tint);
+        }
+        WallpaperFit::Contain => {
+            let scale = (rw / vw).min(rh / vh);
+            let dest = Rect::from_center_size(rect.center(), Vec2::new(vw * scale, vh * scale));
+            painter.image(tex.id(), dest, full_uv, tint);
+        }
+        WallpaperFit::Center => {
+            let ref_scale = (rw / 1920.0).min(rh / 1080.0);
+            let dest = Rect::from_center_size(
+                rect.center(),
+                Vec2::new((vw * ref_scale).max(2.0), (vh * ref_scale).max(2.0)),
+            );
+            painter.image(tex.id(), dest, full_uv, tint);
+        }
+    }
+}
+
 pub(crate) fn section_card(
     ui: &mut egui::Ui,
     pal: ThemePalette,
@@ -406,12 +486,59 @@ pub(crate) fn small_secondary_button(
 impl OpaqueSettingsState {
     pub fn poll_jobs(&mut self, config: &mut LauncherConfig, paths: &AppPaths) -> bool {
         let mut changed = false;
-        let Some(rx) = &self.job_rx else {
-            return false;
-        };
-        if let Ok(result) = rx.try_recv() {
-            self.job_rx = None;
-            match result {
+
+        if let Some(rx) = &self.live_probe_rx {
+            match rx.try_recv() {
+                Ok((probed_path, dims, next_dest)) => {
+                    self.live_probe_path = probed_path;
+                    self.live_probe_size = dims;
+                    self.live_next_dest_preview = Some(next_dest);
+                    self.live_probe_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.live_probe_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(tx_job) = &self.live_transcode {
+            match tx_job.rx.try_recv() {
+                Ok(Ok(dest_path)) => {
+                    let final_str = dest_path.to_string_lossy().into_owned();
+                    let fname = dest_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("1080p MP4")
+                        .to_string();
+                    config.settings.live_wallpaper_path = final_str.clone();
+                    config.settings.live_wallpaper_enabled = true;
+                    self.live_probe_path.clear();
+                    self.live_probe_size = None;
+                    self.live_next_dest_preview = None;
+                    self.live_auto_converted_path = final_str;
+                    self.live_gallery_thumbnails.clear();
+                    self.live_gallery_loading.clear();
+                    self.live_transcode = None;
+                    self.status_banner = format!("Converted 1080p 30fps copy saved as {fname}.");
+                    let _ = config.save(&paths.config_file);
+                    changed = true;
+                }
+                Ok(Err(err_msg)) => {
+                    self.live_transcode = None;
+                    self.status_banner = err_msg;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.live_transcode = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.job_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.job_rx = None;
+                match result {
                 BackgroundJobResult::SteamScan {
                     detected_count,
                     added,
@@ -458,6 +585,7 @@ impl OpaqueSettingsState {
                     }
                 }
             }
+            }
         }
         changed
     }
@@ -468,10 +596,10 @@ impl OpaqueSettingsState {
         ctx: &egui::Context,
         config: &mut LauncherConfig,
         paths: &AppPaths,
-        weather: Option<&WeatherData>,
         dark_mode: bool,
         windows_dark: bool,
         accent: Color32,
+        wallpaper_accent: Option<[u8; 3]>,
         live_status: &LiveStatus,
     ) -> bool {
         let mut changed = self.poll_jobs(config, paths);
@@ -506,8 +634,8 @@ impl OpaqueSettingsState {
                     pal,
                     config,
                     paths,
-                    weather,
                     windows_dark,
+                    wallpaper_accent,
                     live_status,
                 );
             });
@@ -558,10 +686,10 @@ impl OpaqueSettingsState {
         ctx: &egui::Context,
         config: &mut LauncherConfig,
         paths: &AppPaths,
-        weather: Option<&WeatherData>,
         dark_mode: bool,
         windows_dark: bool,
         accent: Color32,
+        wallpaper_accent: Option<[u8; 3]>,
         live_status: &LiveStatus,
     ) -> bool {
         let mut changed = self.poll_jobs(config, paths);
@@ -583,8 +711,8 @@ impl OpaqueSettingsState {
                     pal,
                     config,
                     paths,
-                    weather,
                     windows_dark,
+                    wallpaper_accent,
                     live_status,
                 );
             });
@@ -650,8 +778,8 @@ impl OpaqueSettingsState {
         pal: ThemePalette,
         config: &mut LauncherConfig,
         paths: &AppPaths,
-        weather: Option<&WeatherData>,
         windows_dark: bool,
+        wallpaper_accent: Option<[u8; 3]>,
         live_status: &LiveStatus,
     ) -> bool {
         let mut changed = false;
@@ -730,8 +858,8 @@ impl OpaqueSettingsState {
                             pal,
                             config,
                             paths,
-                            weather,
-                            windows_dark,
+                                    windows_dark,
+                            wallpaper_accent,
                             live_status,
                         );
                     });
@@ -755,7 +883,7 @@ impl OpaqueSettingsState {
                 )
                 .clicked()
             {
-                self.edit_modal = Some(EditTileModal::new_app());
+                self.edit_modal = Some(EditTileModal::new_app(None));
                 self.add_choice_open = false;
             }
             ui.add_space(6.0);
@@ -837,8 +965,8 @@ impl OpaqueSettingsState {
         pal: ThemePalette,
         config: &mut LauncherConfig,
         paths: &AppPaths,
-        weather: Option<&WeatherData>,
         windows_dark: bool,
+        wallpaper_accent: Option<[u8; 3]>,
         live_status: &LiveStatus,
     ) -> bool {
         let mut changed = false;
@@ -1009,30 +1137,6 @@ impl OpaqueSettingsState {
                     }
                 });
 
-                section_card(ui, pal, "SURFACE STYLE (HUB, MUSIC, NOTIFICATIONS & GLASS ICONS)", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Visual style:");
-                        for (style, label) in [
-                            (SurfaceStyle::FrostedAcrylic, "Frosted Acrylic"),
-                            (SurfaceStyle::SolidMatte, "Solid Matte"),
-                        ] {
-                            if choice_chip(ui, pal, s.surface_style == style, label).clicked() {
-                                s.surface_style = style;
-                                changed = true;
-                            }
-                        }
-                    });
-                    let desc = match s.surface_style {
-                        SurfaceStyle::FrostedAcrylic => {
-                            "Frosted translucent acrylic with crisp specular edges."
-                        }
-                        SurfaceStyle::SolidMatte => {
-                            "Matte charcoal cards with softly rounded corners and accent edge highlights."
-                        }
-                    };
-                    ui.label(RichText::new(desc).size(11.5).color(pal.muted_ink));
-                });
-
                 section_card(ui, pal, "DESKTOP OVERLAY & LAYOUT", |ui| {
                     changed |= ui
                         .add(
@@ -1046,6 +1150,19 @@ impl OpaqueSettingsState {
                                 .text("Interface scrim clarity (%)"),
                         )
                         .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut s.surface_opacity, 0..=100)
+                                .text("Surface opacity (%)"),
+                        )
+                        .changed();
+                    ui.label(
+                        RichText::new(
+                            "Adjusts background opacity for the Hub Center, the '+' button, and Solid Matte app cards without changing the icons.",
+                        )
+                        .size(11.0)
+                        .color(pal.muted_ink),
+                    );
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut s.taskbar_distance, 0..=300)
@@ -1072,7 +1189,203 @@ impl OpaqueSettingsState {
                     }
                 });
             }
-            SettingsTab::LiveWallpaper => {
+                        SettingsTab::LiveWallpaper => {
+                if let Some(rx) = &self.live_gallery_thumb_rx {
+                    match rx.try_recv() {
+                        Ok((p, img_opt)) => {
+                            self.live_gallery_loading.remove(&p);
+                            if let Some(img) = img_opt {
+                                let sz = [img.size[0] as u32, img.size[1] as u32];
+                                let tex = ui.ctx().load_texture(
+                                    format!("koko_gallery_thumb_{}", p),
+                                    img,
+                                    TextureOptions::LINEAR,
+                                );
+                                self.live_gallery_thumbnails.insert(p, (tex, sz));
+                            }
+                            self.live_gallery_thumb_rx = None;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.live_gallery_thumb_rx = None;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+
+                let mut gallery_files = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(&paths.live_wallpapers_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() {
+                            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                                let low = ext.to_ascii_lowercase();
+                                if matches!(
+                                    low.as_str(),
+                                    "mp4" | "webm" | "mkv" | "mov" | "avi" | "wmv" | "m4v"
+                                ) {
+                                    gallery_files.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                gallery_files.sort();
+
+                let mut picked_new_video = false;
+                let mut manual_convert_requested = false;
+                let mut cancel_transcode_requested = false;
+
+                section_card(ui, pal, "LIVE WALLPAPER LIBRARY (STATIC THUMBNAILS)", |ui| {
+                    if gallery_files.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No video wallpapers found in Koko's folder yet. Browse or save a video below.",
+                            )
+                            .size(11.5)
+                            .color(pal.muted_ink),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Select any saved live wallpaper below to activate it instantly:",
+                            )
+                            .size(11.5)
+                            .color(pal.muted_ink),
+                        );
+                        ui.add_space(6.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            let card_w = 148.0_f32;
+                            let card_h = 132.0_f32;
+                            for file_path in gallery_files {
+                                let path_str = file_path.to_string_lossy().into_owned();
+                                let file_name = file_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("Wallpaper")
+                                    .to_string();
+                                let is_active = s.live_wallpaper_path.trim() == path_str.trim();
+
+                                if !self.live_gallery_thumbnails.contains_key(&path_str)
+                                    && !self.live_gallery_loading.contains(&path_str)
+                                    && self.live_gallery_thumb_rx.is_none()
+                                {
+                                    self.live_gallery_loading.insert(path_str.clone());
+                                    let target_p = path_str.clone();
+                                    let (tx, rx) = mpsc::channel();
+                                    self.live_gallery_thumb_rx = Some(rx);
+                                    let ctx_g = ui.ctx().clone();
+                                    thread::spawn(move || {
+                                        let ci = extract_video_thumbnail_rgba(&target_p, 256).map(
+                                            |(w, h, rgba)| {
+                                                ColorImage::from_rgba_unmultiplied(
+                                                    [w as usize, h as usize],
+                                                    &rgba,
+                                                )
+                                            },
+                                        );
+                                        let _ = tx.send((target_p, ci));
+                                        ctx_g.request_repaint();
+                                    });
+                                }
+
+                                let (card_rect, card_resp) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, card_h),
+                                    egui::Sense::click(),
+                                );
+                                let card_fill = if is_active {
+                                    pal.sidebar_fill
+                                } else {
+                                    pal.window_fill
+                                };
+                                let card_stroke = if is_active {
+                                    Stroke::new(1.5_f32, pal.accent)
+                                } else {
+                                    Stroke::new(1.0_f32, pal.card_border)
+                                };
+                                let draw_rect = card_rect.shrink(1.0);
+                                let painter = ui.painter();
+                                painter.rect_filled(draw_rect, Rounding::same(8.0), card_fill);
+                                painter.rect_stroke(draw_rect, Rounding::same(8.0), card_stroke);
+
+                                let thumb_rect = Rect::from_min_max(
+                                    card_rect.min + Vec2::new(8.0, 8.0),
+                                    card_rect.min + Vec2::new(card_w - 8.0, 78.0),
+                                );
+                                painter.rect_filled(
+                                    thumb_rect,
+                                    Rounding::same(5.0),
+                                    Color32::from_rgb(11, 15, 23),
+                                );
+
+                                if let Some((tex, _)) = self.live_gallery_thumbnails.get(&path_str) {
+                                    painter.image(
+                                        tex.id(),
+                                        thumb_rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    painter.text(
+                                        thumb_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Loading…",
+                                        egui::FontId::proportional(11.0),
+                                        pal.muted_ink,
+                                    );
+                                }
+
+                                let text_y = card_rect.min.y + 84.0;
+                                painter.text(
+                                    Pos2::new(card_rect.min.x + 8.0, text_y),
+                                    egui::Align2::LEFT_TOP,
+                                    file_name,
+                                    egui::FontId::proportional(11.5),
+                                    pal.ink,
+                                );
+                                let btn_y = text_y + 18.0;
+
+                                let btn_label = if is_active { "Active" } else { "Select" };
+                                let btn_rect = Rect::from_min_size(
+                                    Pos2::new(card_rect.min.x + 8.0, btn_y),
+                                    Vec2::new(card_w - 16.0, 22.0),
+                                );
+                                let btn_hovered = card_resp.hovered()
+                                    && btn_rect.contains(
+                                        ui.input(|i| i.pointer.hover_pos().unwrap_or_default()),
+                                    );
+                                let btn_clicked = card_resp.clicked()
+                                    || (btn_hovered && ui.input(|i| i.pointer.primary_clicked()));
+
+                                if btn_clicked {
+                                    s.live_wallpaper_path = path_str.clone();
+                                    s.live_wallpaper_enabled = true;
+                                    changed = true;
+                                }
+
+                                let fill_b = if is_active {
+                                    pal.accent
+                                } else {
+                                    pal.chip_idle_fill
+                                };
+                                let ink_b = if is_active {
+                                    pal.accent_ink
+                                } else {
+                                    pal.ink
+                                };
+                                painter.rect_filled(btn_rect, Rounding::same(4.0), fill_b);
+                                painter.text(
+                                    btn_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    btn_label,
+                                    egui::FontId::proportional(11.0),
+                                    ink_b,
+                                );
+                            }
+                        });
+                    }
+                });
+
                 section_card(ui, pal, "VIDEO WALLPAPER", |ui| {
                     changed |= ui
                         .checkbox(&mut s.live_wallpaper_enabled, "Enable video live wallpaper")
@@ -1083,7 +1396,7 @@ impl OpaqueSettingsState {
                             .add(
                                 egui::TextEdit::singleline(&mut s.live_wallpaper_path)
                                     .hint_text("Select .mp4 / .webm / .mkv")
-                                    .desired_width(265.0),
+                                    .desired_width(250.0),
                             )
                             .changed()
                         {
@@ -1099,15 +1412,265 @@ impl OpaqueSettingsState {
                             {
                                 s.live_wallpaper_path = picked.to_string_lossy().into_owned();
                                 s.live_wallpaper_enabled = true;
+                                self.live_auto_converted_path.clear();
+                                picked_new_video = true;
                                 changed = true;
                             }
                         }
                         if !s.live_wallpaper_path.is_empty() && ui.button("Clear").clicked() {
                             s.live_wallpaper_path.clear();
                             s.live_wallpaper_enabled = false;
+                            self.live_probe_path.clear();
+                            self.live_probe_size = None;
+                            self.live_next_dest_preview = None;
+                            self.live_auto_converted_path.clear();
                             changed = true;
                         }
                     });
+
+                    ui.add_space(4.0);
+                    let trimmed_path = s.live_wallpaper_path.trim().to_string();
+                    let file_exists = !trimmed_path.is_empty() && Path::new(&trimmed_path).is_file();
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Koko folder: {}",
+                                paths.live_wallpapers_dir.display()
+                            ))
+                            .size(11.0)
+                            .color(pal.muted_ink),
+                        );
+                        if small_secondary_button(ui, pal, "Open folder").clicked() {
+                            open_folder_in_explorer(&paths.live_wallpapers_dir);
+                        }
+                        if file_exists {
+                            let src_p = Path::new(&trimmed_path);
+                            let in_koko_numbered = src_p
+                                .parent()
+                                .is_some_and(|p| p == paths.live_wallpapers_dir)
+                                && src_p
+                                    .file_stem()
+                                    .and_then(|st| st.to_str())
+                                    .and_then(crate::live_wallpaper::parse_correlative_wallpaper_index)
+                                    .is_some();
+                            if !in_koko_numbered
+                                && small_secondary_button(ui, pal, "Save copy to Koko").clicked()
+                            {
+                                match import_to_live_wallpapers_dir(
+                                    &paths.live_wallpapers_dir,
+                                    src_p,
+                                ) {
+                                    Ok(dest) => {
+                                        let dest_str = dest.to_string_lossy().into_owned();
+                                        let fname = dest
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("Live Wallpaper")
+                                            .to_string();
+                                        s.live_wallpaper_path = dest_str;
+                                        self.live_probe_path.clear();
+                                        self.live_next_dest_preview = None;
+                                        self.status_banner =
+                                            format!("Saved to Koko folder as {fname}.");
+                                        changed = true;
+                                    }
+                                    Err(err) => {
+                                        self.status_banner = err;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    if ui
+                        .checkbox(
+                            &mut s.live_wallpaper_convert_1080p30,
+                            "Convert 4K to 1080p 30fps",
+                        )
+                        .changed()
+                    {
+                        if s.live_wallpaper_convert_1080p30 {
+                            s.live_wallpaper_fps = 30;
+                        }
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Automatically creates a numbered 1080p 30fps copy in Koko's Live Wallpapers folder when a >1080p video is selected (built-in Windows transcoder, no external tools).",
+                        )
+                        .size(11.0)
+                        .color(pal.muted_ink),
+                    );
+
+                    if file_exists {
+                        if picked_new_video
+                            || (trimmed_path != self.live_probe_path && self.live_probe_rx.is_none())
+                        {
+                            let probe_target = trimmed_path.clone();
+                            let out_dir = paths.live_wallpapers_dir.clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.live_probe_rx = Some(rx);
+                            let ctx_p = ui.ctx().clone();
+                            thread::spawn(move || {
+                                let dims = probe_video_dimensions(Path::new(&probe_target));
+                                let next_dest = next_live_wallpaper_path(&out_dir, "mp4");
+                                let _ = tx.send((probe_target, dims, next_dest));
+                                ctx_p.request_repaint();
+                            });
+                        }
+                    }
+
+                    let known_size = if self.live_probe_path == trimmed_path {
+                        self.live_probe_size.or(live_status.video_size)
+                    } else {
+                        live_status.video_size
+                    };
+
+                    if let Some([w, h]) = known_size {
+                        if is_above_1080p(w, h) {
+                            let (tw, th) = fit_dims_1080p(w, h);
+                            if s.live_wallpaper_convert_1080p30
+                                && self.live_transcode.is_none()
+                                && file_exists
+                                && self.live_auto_converted_path != trimmed_path
+                            {
+                                self.live_auto_converted_path = trimmed_path.clone();
+                                manual_convert_requested = true;
+                            }
+
+                            ui.add_space(6.0);
+                            let dest_hint = self
+                                .live_next_dest_preview
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| {
+                                    paths
+                                        .live_wallpapers_dir
+                                        .join("Live Wallpaper 1.mp4")
+                                        .display()
+                                        .to_string()
+                                });
+                            egui::Frame::none()
+                                .fill(pal.banner_fill)
+                                .stroke(Stroke::new(1.0_f32, pal.banner_border))
+                                .rounding(Rounding::same(7.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "High resolution detected ({w}x{h} > 1080p). Video exceeds 1080p."
+                                        ))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(pal.banner_ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(if s.live_wallpaper_convert_1080p30 {
+                                            format!(
+                                                "Koko converts it in the background to {tw}x{th} @ 30fps and saves it to: {dest_hint}"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Enable 'Convert 4K to 1080p 30fps' to create a {tw}x{th} @ 30fps copy at: {dest_hint}"
+                                            )
+                                        })
+                                        .size(11.0)
+                                        .color(pal.muted_ink),
+                                    );
+                                    if self.live_transcode.is_none() && file_exists {
+                                        ui.add_space(4.0);
+                                        if small_secondary_button(
+                                            ui,
+                                            pal,
+                                            "Convert to 1080p 30fps now",
+                                        )
+                                        .clicked()
+                                        {
+                                            manual_convert_requested = true;
+                                        }
+                                    }
+                                });
+                        }
+                    }
+
+                    if manual_convert_requested && self.live_transcode.is_none() && file_exists {
+                        self.live_auto_converted_path = trimmed_path.clone();
+                        let handle = start_1080p30_transcode(
+                            PathBuf::from(&trimmed_path),
+                            paths.live_wallpapers_dir.clone(),
+                            ui.ctx().clone(),
+                        );
+                        self.live_transcode = Some(handle);
+                    }
+
+                    if let Some(tx_job) = &self.live_transcode {
+                        ui.add_space(6.0);
+                        let frac = tx_job.fraction();
+                        let pct_txt = (frac * 100.0).round() as u32;
+                        let dest_name = tx_job
+                            .dest_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Live Wallpaper.mp4");
+                        let bar_accent = wallpaper_accent
+                            .map(|rgb| adapt_accent_for_theme(rgb, pal.dark))
+                            .unwrap_or(pal.accent);
+
+                        egui::Frame::none()
+                            .fill(pal.chip_idle_fill)
+                            .stroke(Stroke::new(1.0_f32, pal.card_border))
+                            .rounding(Rounding::same(7.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Converting to 1080p 30fps ({pct_txt}%) → {dest_name}"
+                                        ))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(pal.ink),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Cancel").clicked() {
+                                                cancel_transcode_requested = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(5.0);
+                                let track_w = ui.available_width().max(80.0);
+                                let (track_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(track_w, 8.0),
+                                    egui::Sense::hover(),
+                                );
+                                let p = ui.painter();
+                                p.rect(
+                                    track_rect,
+                                    Rounding::same(4.0),
+                                    pal.window_fill,
+                                    Stroke::new(1.0_f32, pal.chip_idle_border),
+                                );
+                                let fill_w =
+                                    (track_rect.width() * frac.max(0.02)).min(track_rect.width());
+                                let fill_rect = Rect::from_min_size(
+                                    track_rect.min,
+                                    Vec2::new(fill_w, track_rect.height()),
+                                );
+                                p.rect_filled(fill_rect, Rounding::same(4.0), bar_accent);
+                            });
+                        ui.ctx().request_repaint_after(Duration::from_millis(120));
+                    }
+
+                    if cancel_transcode_requested {
+                        if let Some(tx_job) = &self.live_transcode {
+                            tx_job.request_cancel();
+                        }
+                    }
 
                     if s.live_wallpaper_enabled {
                         ui.add_space(4.0);
@@ -1121,7 +1684,11 @@ impl OpaqueSettingsState {
                             ui.label(
                                 RichText::new(format!(
                                     "Active · {w}x{h} · {} fps limit",
-                                    s.live_wallpaper_fps
+                                    if s.live_wallpaper_convert_1080p30 {
+                                        30
+                                    } else {
+                                        s.live_wallpaper_fps.clamp(30, 60)
+                                    }
                                 ))
                                 .size(11.5)
                                 .color(pal.muted_ink),
@@ -1152,18 +1719,31 @@ impl OpaqueSettingsState {
                         }
                     });
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("FPS limit:");
-                        for fps in [15u8, 24, 30, 45, 60] {
-                            let label = format!("{fps}");
-                            if choice_chip(ui, pal, s.live_wallpaper_fps == fps, &label).clicked() {
-                                s.live_wallpaper_fps = fps;
-                                changed = true;
-                            }
+                    let fps_locked = s.live_wallpaper_convert_1080p30;
+                    if !fps_locked {
+                        let snapped = if s.live_wallpaper_fps < 38 {
+                            30
+                        } else if s.live_wallpaper_fps < 53 {
+                            45
+                        } else {
+                            60
+                        };
+                        if s.live_wallpaper_fps != snapped {
+                            s.live_wallpaper_fps = snapped;
                         }
-                        changed |= ui
-                            .add(egui::Slider::new(&mut s.live_wallpaper_fps, 10..=60).suffix(" fps"))
-                            .changed();
+                    }
+                    let displayed_fps = if fps_locked { 30 } else { s.live_wallpaper_fps };
+                    ui.add_enabled_ui(!fps_locked, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("FPS limit:");
+                            for fps in [30u8, 45, 60] {
+                                let label = format!("{fps}");
+                                if choice_chip(ui, pal, displayed_fps == fps, &label).clicked() {
+                                    s.live_wallpaper_fps = fps;
+                                    changed = true;
+                                }
+                            }
+                        });
                     });
 
                     ui.horizontal(|ui| {
@@ -1194,23 +1774,19 @@ impl OpaqueSettingsState {
             }
             SettingsTab::HubCenter => {
                 section_card(ui, pal, "HUB CENTER", |ui| {
+                    ui.add_space(2.0);
                     changed |= ui
-                        .checkbox(&mut s.top_hub_enabled, "Enable Hub Center (top-center bar)")
+                        .add(
+                            egui::Slider::new(&mut s.hub_icon_scale, 80..=150)
+                                .suffix("%")
+                                .text("Inner icons size"),
+                        )
                         .changed();
-                    ui.add_enabled_ui(s.top_hub_enabled, |ui| {
-                        ui.add_space(4.0);
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut s.hub_icon_scale, 80..=150)
-                                    .suffix("%")
-                                    .text("Inner icons size"),
-                            )
-                            .changed();
-                    });
+                    ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Groups Weather, expandable Music controls, active Controller status, and Settings into one clean floating bar at the top center.",
+                                "Hub Center is the top-center floating navigation bar grouping Desktop peek, expandable Music controls, and Settings.",
                             )
                             .size(11.5)
                             .color(pal.muted_ink),
@@ -1221,35 +1797,11 @@ impl OpaqueSettingsState {
 
                 section_card(ui, pal, "HUB MODULES", |ui| {
                     changed |= ui
-                        .checkbox(&mut s.show_weather, "Show Weather chip")
-                        .changed();
-                    changed |= ui
                         .checkbox(
                             &mut s.show_music_player,
                             "Show expandable Music icon while playing",
                         )
                         .changed();
-                    ui.add_enabled_ui(s.controller_enabled, |ui| {
-                        changed |= ui
-                            .checkbox(
-                                &mut s.controller_compact_idle,
-                                "Show active controller icon when connected",
-                            )
-                            .changed();
-                    });
-                    if !s.top_hub_enabled {
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Classic layout active — Weather appears at the top-left, Settings in the top-right corner, and Music as a standalone card.",
-                                )
-                                .size(11.5)
-                                .color(pal.muted_ink),
-                            )
-                            .wrap(),
-                        );
-                    }
                 });
             }
             SettingsTab::Applications => {
@@ -1269,19 +1821,19 @@ impl OpaqueSettingsState {
                     }
                     changed |= ui
                         .add(
-                            egui::Slider::new(&mut s.app_icon_size, 32..=80).text("Icon size (px)"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut s.app_hover_zoom, 0..=40)
-                                .text("Hover zoom (px)"),
+                            egui::Slider::new(&mut s.app_icon_size, 16..=80).text("Icon size (px)"),
                         )
                         .changed();
                     changed |= ui
                         .checkbox(
                             &mut s.app_two_rows,
                             "Dual application rows",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut s.app_dock_centered,
+                            "Center applications dock",
                         )
                         .changed();
                 });
@@ -1319,7 +1871,7 @@ impl OpaqueSettingsState {
                             s.app_icon_glass_bg = false;
                             changed = true;
                         }
-                        if choice_chip(ui, pal, s.app_icon_glass_bg, "Surface / Glass").clicked()
+                        if choice_chip(ui, pal, s.app_icon_glass_bg, "Solid Matte").clicked()
                         {
                             s.app_icon_glass_bg = true;
                             changed = true;
@@ -1330,22 +1882,64 @@ impl OpaqueSettingsState {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Keeps original app icons inside a card matching your Appearance Surface Style (Frosted Acrylic or Solid Matte).",
+                                    "Uses a neutral Solid Matte card matching the Hub and '+' button, following your Surface opacity setting.",
                                 )
                                 .size(11.5)
                                 .color(pal.muted_ink),
                             )
                             .wrap(),
                         );
+                    } else {
+                        ui.add_space(4.0);
+                        changed |= ui
+                            .checkbox(
+                                &mut s.matched_color_transparent,
+                                "Transparent Matched color tiles",
+                            )
+                            .changed();
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Off by default so Matched color tiles stay solid opaque. Enable to apply Surface opacity (%) to Matched color tiles as well.",
+                                )
+                                .size(11.0)
+                                .color(pal.muted_ink),
+                            )
+                            .wrap(),
+                        );
                     }
+                    ui.add_space(6.0);
+                    changed |= ui
+                        .checkbox(
+                            &mut s.auto_stylize_icons,
+                            "Auto-stylize app icons (experimental)",
+                        )
+                        .changed();
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Stylizes app icons into crisp white glyphs (preserving internal seams & cutouts) without flood-fill or hardcoded app lists. In Solid Matte mode cards stay neutral matte matching the Hub & '+'; in Matched color mode each card uses the app's solid color (or transparent if enabled above).",
+                            )
+                            .size(11.0)
+                            .color(pal.muted_ink),
+                        )
+                        .wrap(),
+                    );
                     ui.add_space(8.0);
                     if ui.button("Add Application…").clicked() {
-                        self.edit_modal = Some(EditTileModal::new_app());
+                        self.edit_modal = Some(EditTileModal::new_app(None));
                     }
                 });
             }
             SettingsTab::Games => {
                 section_card(ui, pal, "GAMES LAYOUT", |ui| {
+                    let mut show_games = !s.hide_games;
+                    if ui.checkbox(&mut show_games, "Show Games dock").changed() {
+                        s.hide_games = !show_games;
+                        changed = true;
+                    }
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut s.game_cover_width, 150..=340)
@@ -1426,158 +2020,22 @@ impl OpaqueSettingsState {
                     });
                 });
             }
-            SettingsTab::Weather => {
-                section_card(ui, pal, "DISPLAY & UNITS", |ui| {
-                    changed |= ui
-                        .checkbox(&mut s.show_weather, "Show current weather")
-                        .changed();
-                    if s.top_hub_enabled {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Docked in Hub Center — hover the weather chip at the top center to see full conditions.",
-                                )
-                                .size(11.5)
-                                .color(pal.muted_ink),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    changed |= ui
-                        .checkbox(&mut s.weather_show_city, "Show city name")
-                        .changed();
-                    changed |= ui
-                        .add_enabled(
-                            !s.top_hub_enabled,
-                            egui::Slider::new(&mut s.weather_font_size, 11..=28)
-                                .text("Weather font size (classic top-left mode)"),
-                        )
-                        .changed();
-                    ui.horizontal(|ui| {
-                        ui.label("Temperature unit:");
-                        if choice_chip(ui, pal, s.weather_unit == "C", "Celsius (°C)").clicked() {
-                            s.weather_unit = "C".to_string();
-                            changed = true;
-                        }
-                        if choice_chip(ui, pal, s.weather_unit == "F", "Fahrenheit (°F)").clicked()
-                        {
-                            s.weather_unit = "F".to_string();
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Update frequency:");
-                        if choice_chip(ui, pal, s.weather_interval_min <= 30, "Every 30 min")
-                            .clicked()
-                        {
-                            s.weather_interval_min = 30;
-                            changed = true;
-                        }
-                        if choice_chip(ui, pal, s.weather_interval_min >= 60, "Every 1 hour")
-                            .clicked()
-                        {
-                            s.weather_interval_min = 60;
-                            changed = true;
-                        }
-                    });
-                });
-
-                section_card(ui, pal, "WEATHER API & STATUS", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (key, label) in WEATHER_PROVIDERS {
-                            if choice_chip(ui, pal, s.weather_provider == key, label).clicked() {
-                                s.weather_provider = key.to_string();
-                                self.weather_refresh_requested = true;
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                    if let Some(wx) = weather {
-                        ui.label(
-                            RichText::new(format!(
-                                "Current reading: {}",
-                                wx.format_line(&s.weather_unit, true)
-                            ))
-                            .size(12.0)
-                            .color(pal.ink),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "API: {} (Selected: {})",
-                                weather_provider_label(&wx.provider),
-                                weather_provider_label(&s.weather_provider)
-                            ))
-                            .size(11.5)
-                            .color(pal.muted_ink),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "Selected API: {}  ·  Waiting for weather data…",
-                                weather_provider_label(&s.weather_provider)
-                            ))
-                            .size(12.0)
-                            .color(pal.muted_ink),
-                        );
-                    }
-                });
-
-                section_card(ui, pal, "LOCATION", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("City override:");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut s.weather_city)
-                                    .hint_text("Auto-detect city (or type city name)")
-                                    .desired_width(210.0),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if accent_button(ui, pal, "Apply").clicked() {
-                            self.weather_refresh_requested = true;
-                        }
-                        if ui.button("Refresh").clicked() {
-                            self.weather_refresh_requested = true;
-                        }
-                    });
-                });
-            }
             SettingsTab::Music => {
                 section_card(ui, pal, "NOW PLAYING WIDGET", |ui| {
                     changed |= ui
                         .checkbox(&mut s.show_music_player, "Show Now Playing widget")
                         .changed();
-                    if s.top_hub_enabled {
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Docked in Hub Center — appears only while music is playing and expands the full widget on hover.",
-                                )
-                                .size(11.5)
-                                .color(pal.muted_ink),
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Docked in Hub Center — appears smoothly while music is playing and expands the full widget on hover.",
                             )
-                            .wrap(),
-                        );
-                    }
-                    ui.add_space(6.0);
-                    ui.add_enabled_ui(!s.top_hub_enabled, |ui| {
-                        ui.label("Widget screen position (when Hub Center is off):");
-                        ui.horizontal_wrapped(|ui| {
-                            for (pos, lbl) in [
-                                (MusicPosition::TopRight, "Top Right"),
-                                (MusicPosition::TopLeft, "Top Left"),
-                            ] {
-                                if choice_chip(ui, pal, s.music_position == pos, lbl).clicked() {
-                                    s.music_position = pos;
-                                    changed = true;
-                                }
-                            }
-                        });
-                    });
+                            .size(11.5)
+                            .color(pal.muted_ink),
+                        )
+                        .wrap(),
+                    );
                 });
             }
             SettingsTab::Controller => {
@@ -1605,15 +2063,6 @@ impl OpaqueSettingsState {
                 });
 
                 section_card(ui, pal, "STATUS & INDICATORS", |ui| {
-                    ui.add_enabled_ui(s.controller_enabled, |ui| {
-                        changed |= ui
-                            .checkbox(
-                                &mut s.controller_compact_idle,
-                                "Show active joystick icon when connected",
-                            )
-                            .changed();
-                    });
-                    ui.add_space(6.0);
                     if ui.button("Preview connect icon & sound").clicked() {
                         self.preview_controller_requested = true;
                     }
@@ -1977,13 +2426,14 @@ fn render_viewport_shell(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     egui::CentralPanel::default()
-        .frame(egui::Frame::none().fill(pal.window_fill))
+        .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
         .show(ctx, |ui| {
             let full_rect = ui.max_rect();
-            ui.painter().rect_filled(full_rect, Rounding::ZERO, pal.window_fill);
+            let round = Rounding::same(12.0);
+            ui.painter().rect_filled(full_rect, round, pal.window_fill);
             ui.painter().rect_stroke(
                 full_rect.shrink(0.5),
-                Rounding::ZERO,
+                round,
                 Stroke::new(1.0_f32, pal.window_border),
             );
             let inner_rect = full_rect.shrink(16.0);

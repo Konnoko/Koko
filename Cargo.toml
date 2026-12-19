@@ -1,6 +1,6 @@
 [package]
 name = "Koko"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Lightweight Windows desktop application & game launcher"
 license-file = "LICENSE"
@@ -21,8 +21,11 @@ windows = { version = "0.58", features = [
     "Graphics_DirectX_Direct3D11",
     "Media_Control",
     "Media_Core",
+    "Media_MediaProperties",
     "Media_Playback",
+    "Media_Transcoding",
     "Storage",
+    "Storage_FileProperties",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

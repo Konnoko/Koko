@@ -6,7 +6,8 @@ pub const DEFAULT_ACCENT: [u8; 3] = [37, 99, 235];
 const HUE_BINS: usize = 24;
 
 pub fn extract_accent_from_image_file(path: &Path) -> Option<[u8; 3]> {
-    let img = image::open(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
     let small = img.resize_exact(64, 64, image::imageops::FilterType::Triangle);
     let rgba = small.to_rgba8();
     let w = rgba.width();
