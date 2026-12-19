@@ -15,7 +15,7 @@ A clean, lightweight desktop launcher for Windows 11 with a bottom app & game do
 ## Features
 
 - **Applications & Games Dock** — Quick-access bottom dock for desktop apps (with optional dual rows and drag-to-reorder) alongside your Steam games shelf with automatic cover art and smooth scrolling.
-- **Hub Center** — Centered floating top hub (Desktop switch, Now Playing controls, Settings) with smooth animated transitions, crisp SDF icons, and a minimal 4-dot button when viewing the Windows desktop.
+- **Hub Center** — Centered floating top hub (Desktop switch, Now Playing controls, Settings) 
 - **System Media Controls** — Real-time Windows media playback widget with play/pause, skip, and seek bar scrubbing.
 - **Gamepad Navigation (Games Dock)** — Plug-and-play XInput navigation dedicated to your Games shelf (`Left`/`Right` to browse, `A` to launch or hold `A` to reorder) with connection chimes.
 - **Live Wallpaper** — Hardware-accelerated Direct3D 11 video wallpaper loop (`Cover`, `Contain`, `Stretch`, `Center`), `30`/`45`/`60` FPS cap (locked to `30` when 4K→1080p conversion is active), volume/mute controls, and automatic pause when covered or in fullscreen games.
